@@ -1,0 +1,25 @@
+[package]
+name = "secure_http"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Ultra-small, secure-by-default synchronous HTTPS client for iOS (Swift) and Android (Kotlin) via UniFFI"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ishii-kanade/secure_http"
+
+[lib]
+name = "secure_http"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
+ureq = { version = "3.6.0", default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+webpki-roots = { version = "1.0.12", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
