@@ -9,8 +9,8 @@
 extern "C" {
 #endif
 
-typedef struct UnireqKmpClient UnireqKmpClient;
-typedef struct UnireqKmpCancelToken UnireqKmpCancelToken;
+typedef struct { uint8_t _opaque; } UnireqKmpClient;
+typedef struct { uint8_t _opaque; } UnireqKmpCancelToken;
 
 typedef struct {
     uint64_t timeout_ms;
