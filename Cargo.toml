@@ -9,7 +9,7 @@ repository = "https://github.com/ishii-kanade/unireq"
 readme = "README.md"
 keywords = ["https", "tls13", "uniffi", "mobile", "http-client"]
 categories = ["network-programming", "web-programming::http-client"]
-exclude = ["examples/**", "tools/**", "scripts/**", "packages/**", "Sources/**", "Package.swift", ".github/**", ".spi.yml", "README.ja.md", "CONTRIBUTING.md"]
+exclude = ["examples/**", "tools/**", "scripts/**", "packages/**", "Sources/**", "Package.swift", ".github/**", ".spi.yml", "README.ja.md", "CONTRIBUTING.md", "AGENTS.md"]
 
 [lib]
 name = "unireq"

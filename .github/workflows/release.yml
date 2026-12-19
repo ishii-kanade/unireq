@@ -11,6 +11,7 @@ on:
 permissions:
   contents: write
   packages: write
+  pull-requests: write
 
 jobs:
   build-apple:
@@ -255,6 +256,8 @@ jobs:
           git worktree remove --force "$WORKTREE"
 
       - name: Update Package.swift and Sources/Unireq/unireq.swift and tag release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION="${{ inputs.version }}"
@@ -298,13 +301,28 @@ jobs:
           EOF
 
           git add Package.swift Sources/Unireq/unireq.swift
+          MANIFEST_CHANGED=0
           if ! git diff --cached --quiet; then
-            git commit -m "release: publish SwiftPM manifest for unireq ${VERSION}"
-            git push origin main
+            MANIFEST_CHANGED=1
+            git commit -m "chore(release): publish SwiftPM manifest for unireq ${VERSION}"
           fi
 
+          # Push the bare SemVer tag directly so SwiftPM resolves ${VERSION} immediately
           git tag -f -a "${VERSION}" -m "unireq ${VERSION}"
           git push -f origin "${VERSION}"
+
+          # Sync Package.swift & Sources/Unireq/unireq.swift back to protected main via PR
+          if [ "$MANIFEST_CHANGED" -eq 1 ]; then
+            SYNC_BRANCH="chore/release-${VERSION}-manifest"
+            git push -f origin "HEAD:refs/heads/${SYNC_BRANCH}"
+            if ! gh pr list --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number' | grep -q '^[0-9]'; then
+              gh pr create \
+                --base main \
+                --head "${SYNC_BRANCH}" \
+                --title "chore(release): sync SwiftPM manifest for ${VERSION}" \
+                --body "Automated post-release sync of \`Package.swift\` checksum (\`${CHECKSUM}\`) and \`Sources/Unireq/unireq.swift\` for release \`${VERSION}\`."
+            fi
+          fi
 
       - name: Create GitHub Release with XCFramework & AAR
         env:
