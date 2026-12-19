@@ -1,0 +1,127 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "url": "../../unireq-kmp/0.2.0/unireq-kmp-0.2.0.module",
+    "group": "io.github.ishiikanade",
+    "module": "unireq-kmp",
+    "version": "0.2.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.10.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "iosSimulatorArm64ApiElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp.klib",
+          "url": "unireq-kmp-iossimulatorarm64-0.2.0.klib",
+          "size": 42942,
+          "sha512": "f16350d5a650165819918440bf9d98880f8e2a3f193c9bf7c012635229555ec2bf316457e8a229f91c4a722445587b09774258d6e85ebc9f070b9afb2c7919ac",
+          "sha256": "50ee133db540583a22017a2f3737bc07465a14cadcea55d1bc598d5e0369010a",
+          "sha1": "50bb4109c7cff442a7f12380849577c152f7d8d4",
+          "md5": "93c6d5fce382f08282267e514f0d28a8"
+        },
+        {
+          "name": "unireq-kmp-cinterop-unireqKmp.klib",
+          "url": "unireq-kmp-iossimulatorarm64-0.2.0-cinterop-unireqKmp.klib",
+          "size": 10872802,
+          "sha512": "c440c99098cca1506b9bf829bd3cf2d2bd17fcec4d5fa271c855eb76c83bfa0b2ce15de90955d6a70e57b38ef4d1b8b57cc75ebf239786597d132f0a68d24f6c",
+          "sha256": "9caee19b98bd2feca0f62ebdc2e0fb1c44877ac16853ac73716bed6c40d5c760",
+          "sha1": "817bac2f3dea9df825b9ac5208727ee5c317dfec",
+          "md5": "2b2053aa92a10fb33488ad884a0db4f2"
+        }
+      ]
+    },
+    {
+      "name": "iosSimulatorArm64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "files": [
+        {
+          "name": "unireq-kmp-iossimulatorarm64-0.2.0-sources.jar",
+          "url": "unireq-kmp-iossimulatorarm64-0.2.0-sources.jar",
+          "size": 7307,
+          "sha512": "544cee7e02553f235f767048e28244a19d9326e6f94c469899a9391224b20073964f47620845bd4b3a3c243d622d4da1ee3a424b70c2d40a64d4f653a2efd6fa",
+          "sha256": "869aa28e49e8c3a0f2068e481daa155d87f8d9c5d9219134a93436a28afb2dc0",
+          "sha1": "7dfcf97df79bcdf42546e6a889b9048916e20994",
+          "md5": "0e9aba7516eac9e452bc81c69bf61732"
+        }
+      ]
+    },
+    {
+      "name": "iosSimulatorArm64MetadataElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp-iossimulatorarm64-0.2.0-metadata.jar",
+          "url": "unireq-kmp-iossimulatorarm64-0.2.0-metadata.jar",
+          "size": 27718,
+          "sha512": "a0637efa40b14fafb3410a505ed2d4e4b00932a7b18171ee0d6282695509ab03bf9ad29e139987b506a099d0a3eb9862796d451589c796a6bfcf42b5dfa4a677",
+          "sha256": "7bfba92918aca3894de92a5f97449fa8e5b46cbd6c9997249397ddc78182d718",
+          "sha1": "ca68bb46d711e638b838e0cd179d754695825e62",
+          "md5": "ec33b7b550af851211a9ff92619496dd"
+        }
+      ]
+    }
+  ]
+}
