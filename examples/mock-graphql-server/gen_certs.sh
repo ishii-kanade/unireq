@@ -17,6 +17,8 @@ openssl req -x509 -new -nodes \
   -subj "/CN=unireq Mock GraphQL Root CA" \
   -addext "basicConstraints=critical,CA:TRUE" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "subjectKeyIdentifier=hash" \
+  -addext "authorityKeyIdentifier=keyid:always,issuer" \
   -out "$CERT_DIR/ca.crt"
 
 # 2. Generate ephemeral ECDSA P-256 Server key (PKCS#8) and CSR
@@ -33,6 +35,8 @@ cat > "$CERT_DIR/ext.cnf" <<'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
 subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.0.2.2
 EOF
 

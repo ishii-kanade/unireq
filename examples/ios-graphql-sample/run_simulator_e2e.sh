@@ -39,6 +39,7 @@ ctx = ssl.create_default_context(cafile=ca_path)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx.maximum_version = ssl.TLSVersion.TLSv1_3
 
+last_err = None
 for _ in range(50):
     try:
         with urllib.request.urlopen("https://127.0.0.1:8443/health", context=ctx, timeout=2) as resp:
@@ -46,10 +47,11 @@ for _ in range(50):
             print(f"Mock GraphQL server ready: {body}", flush=True)
             assert body["status"] == "ok" and body["tls"] == "TLSv1.3"
             break
-    except Exception:
+    except Exception as exc:
+        last_err = exc
         time.sleep(0.1)
 else:
-    raise SystemExit("Mock GraphQL server did not become ready in time")
+    raise SystemExit(f"Mock GraphQL server did not become ready in time: {last_err!r}")
 PY
 
 SIMULATOR_UDID="$(python3 - <<'PY'
