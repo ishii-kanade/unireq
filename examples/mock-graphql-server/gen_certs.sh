@@ -9,16 +9,32 @@ IOS_RESOURCES_DIR="$REPO_ROOT/examples/ios-graphql-sample/Resources"
 
 mkdir -p "$CERT_DIR" "$ANDROID_ASSETS_DIR" "$IOS_RESOURCES_DIR"
 
-# 1. Generate ephemeral ECDSA P-256 Root CA
+echo "Using openssl: $(openssl version)"
+
+# 1. Generate ephemeral ECDSA P-256 Root CA using a portable OpenSSL config file
+#    (works identically across OpenSSL 1.1.1, OpenSSL 3.x, and Apple LibreSSL)
+cat > "$CERT_DIR/ca.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+
+[dn]
+CN = unireq Mock GraphQL Root CA
+
+[v3_ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always, issuer
+EOF
+
 openssl ecparam -name prime256v1 -genkey -noout -out "$CERT_DIR/ca.key"
 openssl req -x509 -new -nodes \
   -key "$CERT_DIR/ca.key" \
   -sha256 -days 30 \
-  -subj "/CN=unireq Mock GraphQL Root CA" \
-  -addext "basicConstraints=critical,CA:TRUE" \
-  -addext "keyUsage=critical,keyCertSign,cRLSign" \
-  -addext "subjectKeyIdentifier=hash" \
-  -addext "authorityKeyIdentifier=keyid:always,issuer" \
+  -config "$CERT_DIR/ca.cnf" \
+  -extensions v3_ca \
   -out "$CERT_DIR/ca.crt"
 
 # 2. Generate ephemeral ECDSA P-256 Server key (PKCS#8) and CSR
@@ -50,7 +66,10 @@ openssl x509 -req \
   -days 30 -sha256 \
   -extfile "$CERT_DIR/ext.cnf"
 
-rm -f "$CERT_DIR/server.csr" "$CERT_DIR/ext.cnf" "$CERT_DIR/ca.srl"
+rm -f "$CERT_DIR/ca.cnf" "$CERT_DIR/server.csr" "$CERT_DIR/ext.cnf" "$CERT_DIR/ca.srl"
+
+# Verify the signed certificate chain immediately
+openssl verify -CAfile "$CERT_DIR/ca.crt" "$CERT_DIR/server.crt"
 
 # 4. Copy ONLY the public Root CA cert into Android assets & iOS bundle resources
 cp "$CERT_DIR/ca.crt" "$ANDROID_ASSETS_DIR/mock_root_ca.pem"
