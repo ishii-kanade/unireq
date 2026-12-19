@@ -413,21 +413,60 @@ jobs:
               _ = try client.send(request: HttpRequest(url: "http://example.com", method: .get))
               fatalError("Expected HttpError.InsecureUrl")
           } catch HttpError.InsecureUrl(let reason) {
-              print("SwiftPM external consumer check PASSED! Rejected http:// -> \(reason)")
+              print("SwiftPM check 1/2 PASSED: rejected http:// -> \(reason)")
           }
+
+          do {
+              _ = try Client.withCustomRootPem(rootCaPem: Data("invalid-pem".utf8), defaultTimeoutMs: 5_000)
+              fatalError("Expected HttpError.TlsError")
+          } catch HttpError.TlsError(let reason) {
+              print("SwiftPM check 2/2 PASSED: rejected invalid PEM -> \(reason)")
+          }
+
+          print("SwiftPM external consumer check PASSED!")
           EOF
 
           cd "$CONSUMER_DIR"
-          swift run
+          swift build -c release
+          BIN_PATH="$(swift build -c release --show-bin-path)/UnireqConsumerCheck"
+          codesign --force --sign - "$BIN_PATH"
+          codesign -vv --strict "$BIN_PATH"
+          "$BIN_PATH"
 
-      - name: Verify public Android Maven repository URLs
+      - name: Verify public Android Maven repository & AAR contents
         run: |
           set -euo pipefail
           VERSION="${{ inputs.version }}"
           BASE="https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo/io/github/ishiikanade/unireq/${VERSION}"
-          for ext in aar pom module; do
-            URL="${BASE}/unireq-${VERSION}.${ext}"
-            echo "Checking $URL"
-            curl -fsSI "$URL" | head -n 5
+          MAVEN_DIR="/tmp/maven-consumer"
+          rm -rf "$MAVEN_DIR"
+          mkdir -p "$MAVEN_DIR"
+
+          for suffix in aar aar.sha256 pom module; do
+            URL="${BASE}/unireq-${VERSION}.${suffix}"
+            echo "Downloading $URL"
+            curl -fsSL "$URL" -o "${MAVEN_DIR}/unireq-${VERSION}.${suffix}"
           done
-          echo "Public Android Maven repository check PASSED!"
+
+          AAR_FILE="${MAVEN_DIR}/unireq-${VERSION}.aar"
+          ACTUAL_SHA="$(shasum -a 256 "$AAR_FILE" | awk '{print $1}')"
+          EXPECTED_SHA="$(tr -d '[:space:]' < "${AAR_FILE}.sha256")"
+          echo "AAR SHA-256: $ACTUAL_SHA"
+          test "$ACTUAL_SHA" = "$EXPECTED_SHA"
+
+          POM_FILE="${MAVEN_DIR}/unireq-${VERSION}.pom"
+          grep -q "<artifactId>jna</artifactId>" "$POM_FILE"
+          grep -q "<type>aar</type>" "$POM_FILE"
+
+          AAR_LISTING="$(unzip -l "$AAR_FILE")"
+          echo "$AAR_LISTING"
+          for expected in \
+            "jni/arm64-v8a/libunireq.so" \
+            "jni/armeabi-v7a/libunireq.so" \
+            "jni/x86_64/libunireq.so" \
+            "jni/x86/libunireq.so" \
+            "classes.jar" \
+            "proguard.txt"; do
+            echo "$AAR_LISTING" | grep -q "$expected"
+          done
+          echo "Public Android Maven repository & AAR contents check PASSED!"
