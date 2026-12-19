@@ -631,4 +631,64 @@ vlQaAe5/9WJ/bUqa+f42ArSp/ikAq8wvpC1a6brarJhv2lWNmbjPn7bB\n\
 
         let _ = server_handle.join();
     }
+
+    #[test]
+    fn with_custom_root_pem_rejects_invalid_or_empty_pem() {
+        for bad_pem in [&b""[..], &b"not-a-valid-pem"[..]] {
+            let err = match Client::with_custom_root_pem(bad_pem.to_vec(), 5_000) {
+                Ok(_) => panic!("expected TlsError for invalid PEM"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, HttpError::TlsError { .. }),
+                "expected HttpError::TlsError, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_custom_root_pem_supports_ip_literal_san() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept TCP");
+            let conn = ServerConnection::new(server_cfg).expect("server conn");
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut leftover = Vec::new();
+            let req = read_http_request(&mut tls, &mut leftover).expect("read request");
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/graphql");
+            assert_eq!(
+                tls.conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            write_http_response(
+                &mut tls,
+                200,
+                &[("Content-Type", "application/json")],
+                br#"{"data":{"ok":true}}"#,
+            );
+        });
+
+        let client = Client::with_custom_root_pem(TEST_CA_CERT_PEM.to_vec(), 5_000)
+            .expect("custom root CA PEM should parse");
+        let res = client
+            .send(HttpRequest {
+                url: format!("https://127.0.0.1:{port}/graphql"),
+                method: HttpMethod::Post,
+                headers: HashMap::from([(
+                    "Content-Type".to_string(),
+                    "application/json".to_string(),
+                )]),
+                body: Some(br#"{"query":"{ ok }"}"#.to_vec()),
+                timeout_ms: None,
+            })
+            .expect("IP-literal TLS 1.3 request should succeed");
+
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, br#"{"data":{"ok":true}}"#);
+        server_handle.join().expect("server thread panicked");
+    }
 }

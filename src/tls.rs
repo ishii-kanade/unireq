@@ -2,7 +2,8 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use ureq::unversioned::transport::time::{
     Duration as TransportDuration, Instant as TransportInstant,
@@ -10,6 +11,8 @@ use ureq::unversioned::transport::time::{
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport, TransportAdapter,
 };
+
+use crate::types::HttpError;
 
 /// Abstraction for TLS certificate verification.
 ///
@@ -19,8 +22,28 @@ use ureq::unversioned::transport::{
 /// inside `build_tls13_client_config` without changing `Client` or UniFFI exports.
 pub(crate) enum CertVerifierSource {
     WebPkiRoots,
-    #[cfg(test)]
     CustomRootStore(RootCertStore),
+}
+
+/// Parses one or more PEM-encoded X.509 Root CA certificates into a `RootCertStore`.
+pub(crate) fn parse_root_store_from_pem(pem_bytes: &[u8]) -> Result<RootCertStore, HttpError> {
+    let mut store = RootCertStore::empty();
+    for item in CertificateDer::pem_slice_iter(pem_bytes) {
+        let cert = item.map_err(|e| HttpError::TlsError {
+            reason: format!("failed to decode PEM root certificate: {e}"),
+        })?;
+        store.add(cert).map_err(|e| HttpError::TlsError {
+            reason: format!("invalid X.509 root certificate: {e}"),
+        })?;
+    }
+
+    if store.is_empty() {
+        return Err(HttpError::TlsError {
+            reason: "no valid PEM root certificates found".to_string(),
+        });
+    }
+
+    Ok(store)
 }
 
 /// Returns the `ring`-backed `CryptoProvider` chosen for minimal binary size
@@ -45,7 +68,6 @@ pub(crate) fn build_tls13_client_config(verifier: CertVerifierSource) -> Arc<Cli
             let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             builder.with_root_certificates(root_store).with_no_client_auth()
         }
-        #[cfg(test)]
         CertVerifierSource::CustomRootStore(root_store) => {
             builder.with_root_certificates(root_store).with_no_client_auth()
         }

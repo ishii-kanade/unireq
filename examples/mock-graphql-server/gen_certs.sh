@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+CERT_DIR="${1:-$SCRIPT_DIR/.certs}"
+ASSETS_DIR="$REPO_ROOT/examples/android-graphql-sample/app/src/main/assets"
+
+mkdir -p "$CERT_DIR" "$ASSETS_DIR"
+
+# 1. Generate ephemeral ECDSA P-256 Root CA
+openssl ecparam -name prime256v1 -genkey -noout -out "$CERT_DIR/ca.key"
+openssl req -x509 -new -nodes \
+  -key "$CERT_DIR/ca.key" \
+  -sha256 -days 30 \
+  -subj "/CN=secure_http Mock GraphQL Root CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -out "$CERT_DIR/ca.crt"
+
+# 2. Generate ephemeral ECDSA P-256 Server key (PKCS#8) and CSR
+openssl ecparam -name prime256v1 -genkey -noout -out "$CERT_DIR/server_raw.key"
+openssl pkcs8 -topk8 -nocrypt -in "$CERT_DIR/server_raw.key" -out "$CERT_DIR/server.key"
+rm -f "$CERT_DIR/server_raw.key"
+
+openssl req -new \
+  -key "$CERT_DIR/server.key" \
+  -subj "/CN=localhost" \
+  -out "$CERT_DIR/server.csr"
+
+cat > "$CERT_DIR/ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.0.2.2
+EOF
+
+# 3. Sign Server cert with SAN for localhost, 127.0.0.1, and Android Emulator host alias 10.0.2.2
+openssl x509 -req \
+  -in "$CERT_DIR/server.csr" \
+  -CA "$CERT_DIR/ca.crt" \
+  -CAkey "$CERT_DIR/ca.key" \
+  -CAcreateserial \
+  -out "$CERT_DIR/server.crt" \
+  -days 30 -sha256 \
+  -extfile "$CERT_DIR/ext.cnf"
+
+rm -f "$CERT_DIR/server.csr" "$CERT_DIR/ext.cnf" "$CERT_DIR/ca.srl"
+
+# 4. Copy ONLY the public Root CA cert into Android assets (private keys never enter the APK)
+cp "$CERT_DIR/ca.crt" "$ASSETS_DIR/mock_root_ca.pem"
+
+echo "Generated TLS 1.3 mock certificates in: $CERT_DIR"
+echo "Copied public Root CA to: $ASSETS_DIR/mock_root_ca.pem"

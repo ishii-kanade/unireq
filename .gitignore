@@ -1,2 +1,11 @@
 /target
+/tools/uniffi-bindgen/target
 .DS_Store
+examples/mock-graphql-server/.certs/
+examples/android-graphql-sample/.gradle/
+examples/android-graphql-sample/build/
+examples/android-graphql-sample/app/build/
+examples/android-graphql-sample/local.properties
+examples/android-graphql-sample/app/src/main/jniLibs/
+examples/android-graphql-sample/app/src/main/java/uniffi/
+examples/android-graphql-sample/app/src/main/assets/mock_root_ca.pem

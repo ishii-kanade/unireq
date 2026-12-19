@@ -10,7 +10,9 @@ use ureq::http::{Method, Request, Response, Uri};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector, TcpConnector};
 
-use crate::tls::{CertVerifierSource, Tls13Connector, build_tls13_client_config};
+use crate::tls::{
+    CertVerifierSource, Tls13Connector, build_tls13_client_config, parse_root_store_from_pem,
+};
 use crate::types::{HttpError, HttpRequest, HttpResponse};
 
 /// Default total request timeout (30 seconds).
@@ -26,7 +28,7 @@ const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) fn validate_https_url(url: &str) -> Result<Uri, HttpError> {
     if url.is_empty() {
         return Err(HttpError::InvalidUrl {
-            message: "URL must not be empty".to_string(),
+            reason: "URL must not be empty".to_string(),
         });
     }
 
@@ -36,7 +38,7 @@ pub(crate) fn validate_https_url(url: &str) -> Result<Uri, HttpError> {
         || url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("http:"))
     {
         return Err(HttpError::InsecureUrl {
-            message: "plaintext HTTP ('http://') is forbidden; only 'https://' is allowed"
+            reason: "plaintext HTTP ('http://') is forbidden; only 'https://' is allowed"
                 .to_string(),
         });
     }
@@ -53,7 +55,7 @@ pub(crate) fn validate_https_url(url: &str) -> Result<Uri, HttpError> {
 
         if is_valid_scheme && !scheme_prefix.eq_ignore_ascii_case("https") {
             return Err(HttpError::InsecureUrl {
-                message: format!(
+                reason: format!(
                     "scheme '{scheme_prefix}://' is forbidden; only 'https://' is allowed"
                 ),
             });
@@ -61,21 +63,21 @@ pub(crate) fn validate_https_url(url: &str) -> Result<Uri, HttpError> {
     }
 
     let uri: Uri = url.parse().map_err(|e| HttpError::InvalidUrl {
-        message: format!("invalid URL: {e}"),
+        reason: format!("invalid URL: {e}"),
     })?;
 
     match uri.scheme() {
         Some(scheme) if scheme.as_str().eq_ignore_ascii_case("https") => {}
         Some(scheme) => {
             return Err(HttpError::InsecureUrl {
-                message: format!(
+                reason: format!(
                     "scheme '{scheme}' is forbidden; only 'https://' is allowed"
                 ),
             });
         }
         None => {
             return Err(HttpError::InvalidUrl {
-                message: "URL must include the 'https://' scheme".to_string(),
+                reason: "URL must include the 'https://' scheme".to_string(),
             });
         }
     }
@@ -83,7 +85,7 @@ pub(crate) fn validate_https_url(url: &str) -> Result<Uri, HttpError> {
     match uri.authority() {
         Some(authority) if !authority.host().is_empty() => Ok(uri),
         _ => Err(HttpError::InvalidUrl {
-            message: "URL is missing a host".to_string(),
+            reason: "URL is missing a host".to_string(),
         }),
     }
 }
@@ -167,6 +169,22 @@ impl Client {
         ))
     }
 
+    /// Creates a new `Client` trusting only the provided PEM-encoded Root CA certificate(s).
+    ///
+    /// Keeps strict TLS 1.3 enforcement and full X.509 certificate chain / SAN verification,
+    /// enabling Root CA pinning in production or trusting a private/mock CA during integration tests.
+    #[uniffi::constructor]
+    pub fn with_custom_root_pem(
+        root_ca_pem: Vec<u8>,
+        default_timeout_ms: u64,
+    ) -> Result<Arc<Self>, HttpError> {
+        let root_store = parse_root_store_from_pem(&root_ca_pem)?;
+        Ok(Arc::new(Self::build_with_verifier(
+            default_timeout_ms,
+            CertVerifierSource::CustomRootStore(root_store),
+        )))
+    }
+
     /// Returns the client's default request timeout in milliseconds.
     pub fn default_timeout_ms(&self) -> u64 {
         self.default_timeout_ms
@@ -180,11 +198,11 @@ impl Client {
         for (key, value) in &request.headers {
             let name = HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
                 HttpError::InvalidHeader {
-                    message: format!("invalid header name '{key}': {e}"),
+                    reason: format!("invalid header name '{key}': {e}"),
                 }
             })?;
             let val = HeaderValue::from_str(value).map_err(|e| HttpError::InvalidHeader {
-                message: format!("invalid value for header '{key}': {e}"),
+                reason: format!("invalid value for header '{key}': {e}"),
             })?;
             validated_headers.push((name, val));
         }
@@ -192,7 +210,7 @@ impl Client {
         let effective_timeout_ms = request.timeout_ms.unwrap_or(self.default_timeout_ms);
         if effective_timeout_ms == 0 {
             return Err(HttpError::Timeout {
-                message: "request timeout is 0ms".to_string(),
+                reason: "request timeout is 0ms".to_string(),
             });
         }
 
@@ -260,48 +278,48 @@ fn contains_rustls_error(io_err: &io::Error) -> bool {
 
 fn map_ureq_error(err: ureq::Error) -> HttpError {
     match err {
-        ureq::Error::RequireHttpsOnly(msg) => HttpError::InsecureUrl { message: msg },
+        ureq::Error::RequireHttpsOnly(msg) => HttpError::InsecureUrl { reason: msg },
         ureq::Error::Timeout(timeout) => HttpError::Timeout {
-            message: format!("request timed out ({timeout})"),
+            reason: format!("request timed out ({timeout})"),
         },
         ureq::Error::Tls(msg) => HttpError::TlsError {
-            message: msg.to_string(),
+            reason: msg.to_string(),
         },
-        ureq::Error::BadUri(msg) => HttpError::InvalidUrl { message: msg },
+        ureq::Error::BadUri(msg) => HttpError::InvalidUrl { reason: msg },
         ureq::Error::Http(e) => HttpError::InvalidHeader {
-            message: e.to_string(),
+            reason: e.to_string(),
         },
         ureq::Error::Other(boxed) => {
             if boxed.is::<rustls::Error>() {
                 HttpError::TlsError {
-                    message: boxed.to_string(),
+                    reason: boxed.to_string(),
                 }
             } else {
                 HttpError::NetworkError {
-                    message: boxed.to_string(),
+                    reason: boxed.to_string(),
                 }
             }
         }
         ureq::Error::Io(io_err) => {
             if contains_rustls_error(&io_err) {
                 HttpError::TlsError {
-                    message: io_err.to_string(),
+                    reason: io_err.to_string(),
                 }
             } else if matches!(
                 io_err.kind(),
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
             ) {
                 HttpError::Timeout {
-                    message: io_err.to_string(),
+                    reason: io_err.to_string(),
                 }
             } else {
                 HttpError::NetworkError {
-                    message: io_err.to_string(),
+                    reason: io_err.to_string(),
                 }
             }
         }
         other => HttpError::NetworkError {
-            message: other.to_string(),
+            reason: other.to_string(),
         },
     }
 }

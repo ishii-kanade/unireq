@@ -1,0 +1,112 @@
+package com.example.securehttp.graphql
+
+import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.withTagValue
+import androidx.test.espresso.matcher.ViewMatchers.withText
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.equalTo
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.junit.runner.RunWith
+import uniffi.secure_http.Client
+import uniffi.secure_http.HttpException
+import uniffi.secure_http.HttpMethod
+import uniffi.secure_http.HttpRequest
+
+@RunWith(AndroidJUnit4::class)
+class MainActivityGraphQlEmulatorTest {
+
+    @Test
+    fun fetchesAndParsesGraphQlOverTls13AndRendersUi() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val deadlineMs = System.currentTimeMillis() + 15_000L
+            var latestStatus = MainActivity.STATUS_LOADING
+
+            while (System.currentTimeMillis() < deadlineMs) {
+                scenario.onActivity { activity ->
+                    latestStatus = activity.currentStatusText()
+                }
+                if (latestStatus != MainActivity.STATUS_LOADING) {
+                    break
+                }
+                Thread.sleep(100)
+            }
+
+            assertTrue(
+                "Expected successful GraphQL load on emulator, got status: '$latestStatus'",
+                latestStatus.contains("HTTP 200") && latestStatus.contains("TLSv1.3"),
+            )
+
+            onView(withTagValue(equalTo(MainActivity.TAG_STATUS)))
+                .check(matches(allOf(isDisplayed(), withText(containsString("HTTP 200")))))
+
+            onView(withTagValue(equalTo(MainActivity.TAG_SUMMARY)))
+                .check(
+                    matches(
+                        allOf(
+                            isDisplayed(),
+                            withText(containsString("ishii-kanade")),
+                            withText(containsString("TLSv1.3")),
+                            withText(containsString("rustls + ring")),
+                        ),
+                    ),
+                )
+
+            onView(withTagValue(equalTo(MainActivity.TAG_PROJECTS)))
+                .check(
+                    matches(
+                        allOf(
+                            isDisplayed(),
+                            withText(containsString("secure_http")),
+                            withText(containsString("graphql-mobile-gateway")),
+                        ),
+                    ),
+                )
+        }
+    }
+
+    @Test
+    fun rejectsPlaintextHttpViaUniFfiOnEmulator() {
+        Client().use { client ->
+            try {
+                client.send(
+                    HttpRequest(
+                        url = "http://10.0.2.2:8443/graphql",
+                        method = HttpMethod.POST,
+                    ),
+                )
+                fail("Plaintext http:// request must be rejected with HttpException.InsecureUrl")
+            } catch (e: HttpException.InsecureUrl) {
+                assertTrue(
+                    "Expected https:// explanation, got: ${e.reason}",
+                    e.reason.contains("https://"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun rejectsUntrustedCertWithDefaultWebPkiClientOnEmulator() {
+        Client.withTimeout(5_000UL).use { client ->
+            try {
+                client.send(
+                    HttpRequest(
+                        url = MainActivity.DEFAULT_EMULATOR_ENDPOINT,
+                        method = HttpMethod.POST,
+                        headers = mapOf("Content-Type" to "application/json"),
+                        body = """{"query":"{ viewer { handle } }"}""".encodeToByteArray(),
+                    ),
+                )
+                fail("Default webpki-roots Client must reject self-signed mock CA certificate")
+            } catch (_: HttpException.TlsException) {
+                // Expected: strict X.509 certificate chain verification rejected the mock CA.
+            }
+        }
+    }
+}

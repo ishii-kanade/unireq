@@ -58,28 +58,28 @@ pub struct HttpResponse {
 pub enum HttpError {
     /// Plaintext (`http://`) or non-HTTPS scheme was rejected before network I/O
     /// or during a redirect downgrade attempt.
-    InsecureUrl { message: String },
+    InsecureUrl { reason: String },
     /// Malformed URL or missing host.
-    InvalidUrl { message: String },
+    InvalidUrl { reason: String },
     /// Invalid HTTP header name or value (including CRLF injection attempts).
-    InvalidHeader { message: String },
+    InvalidHeader { reason: String },
     /// Connect, TLS handshake, or request/response I/O exceeded the timeout budget.
-    Timeout { message: String },
+    Timeout { reason: String },
     /// TLS 1.3 handshake or certificate verification failure.
-    TlsError { message: String },
+    TlsError { reason: String },
     /// Transport, DNS, or HTTP protocol failure.
-    NetworkError { message: String },
+    NetworkError { reason: String },
 }
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InsecureUrl { message } => write!(f, "insecure URL: {message}"),
-            Self::InvalidUrl { message } => write!(f, "invalid URL: {message}"),
-            Self::InvalidHeader { message } => write!(f, "invalid header: {message}"),
-            Self::Timeout { message } => write!(f, "timeout: {message}"),
-            Self::TlsError { message } => write!(f, "TLS error: {message}"),
-            Self::NetworkError { message } => write!(f, "network error: {message}"),
+            Self::InsecureUrl { reason } => write!(f, "insecure URL: {reason}"),
+            Self::InvalidUrl { reason } => write!(f, "invalid URL: {reason}"),
+            Self::InvalidHeader { reason } => write!(f, "invalid header: {reason}"),
+            Self::Timeout { reason } => write!(f, "timeout: {reason}"),
+            Self::TlsError { reason } => write!(f, "TLS error: {reason}"),
+            Self::NetworkError { reason } => write!(f, "network error: {reason}"),
         }
     }
 }
