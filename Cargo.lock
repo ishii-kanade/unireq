@@ -510,7 +510,10 @@ dependencies = [
 name = "unireq"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "ring",
  "rustls",
+ "rustls-webpki",
  "uniffi",
  "ureq",
  "webpki-roots",
