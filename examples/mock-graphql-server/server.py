@@ -120,6 +120,10 @@ class GraphQlHandler(BaseHTTPRequestHandler):
         sys.stdout.flush()
 
 
+class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="TLS 1.3 Mock GraphQL Server")
     parser.add_argument("--host", default="0.0.0.0")
@@ -133,7 +137,7 @@ def main() -> None:
     ssl_ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ssl_ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
-    server = ThreadingHTTPServer((args.host, args.port), GraphQlHandler)
+    server = ExclusiveThreadingHTTPServer((args.host, args.port), GraphQlHandler)
     server.socket = ssl_ctx.wrap_socket(server.socket, server_side=True)
 
     print(

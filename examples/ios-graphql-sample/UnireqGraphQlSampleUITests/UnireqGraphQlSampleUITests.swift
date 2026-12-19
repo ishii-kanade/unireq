@@ -8,6 +8,9 @@ final class UnireqGraphQlSampleUITests: XCTestCase {
 
     func testRendersFetchedGraphQlDashboardOverTls13() {
         let app = XCUIApplication()
+        if let endpoint = ProcessInfo.processInfo.environment["UNIREQ_GRAPHQL_ENDPOINT"] {
+            app.launchEnvironment["UNIREQ_GRAPHQL_ENDPOINT"] = endpoint
+        }
         app.launch()
 
         let status = app.staticTexts["status_text"]

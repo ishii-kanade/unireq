@@ -26,10 +26,12 @@ final class UnireqGraphQlSampleTests: XCTestCase {
 
     func testRejectsPlaintextHttpViaUniFfiOnSimulator() {
         let client = Client()
+        let insecureUrl = GraphQlRepository.defaultSimulatorEndpoint
+            .replacingOccurrences(of: "https://", with: "http://")
         do {
             _ = try client.send(
                 request: HttpRequest(
-                    url: "http://localhost:8443/graphql",
+                    url: insecureUrl,
                     method: .post
                 )
             )

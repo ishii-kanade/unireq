@@ -21,7 +21,10 @@ enum GraphQlRepositoryError: LocalizedError {
 /// - Swift owns async scheduling (`Task.detached`) and JSON serialization/parsing (`Codable`).
 /// - Rust (`unireq`) owns strict HTTPS + TLS 1.3 transport of raw `Data` byte payloads.
 final class GraphQlRepository: Sendable {
-    static let defaultSimulatorEndpoint = "https://localhost:8443/graphql"
+    static var defaultSimulatorEndpoint: String {
+        ProcessInfo.processInfo.environment["UNIREQ_GRAPHQL_ENDPOINT"]
+            ?? "https://127.0.0.1:18443/graphql"
+    }
 
     private let client: Client
     private let endpointUrl: String

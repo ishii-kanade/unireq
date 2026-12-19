@@ -19,15 +19,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+PORT="$(python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+)"
+ENDPOINT="https://127.0.0.1:${PORT}/graphql"
+echo "Starting mock TLS 1.3 GraphQL server on ephemeral port $PORT ($ENDPOINT)"
+
 python3 "$REPO_ROOT/examples/mock-graphql-server/server.py" \
   --host 127.0.0.1 \
-  --port 8443 \
+  --port "$PORT" \
   --cert "$CERT_DIR/server.crt" \
   --key "$CERT_DIR/server.key" \
   >"$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
-python3 - "$CERT_DIR/ca.crt" <<'PY'
+python3 - "$CERT_DIR/ca.crt" "$PORT" <<'PY'
 import json
 import ssl
 import sys
@@ -35,6 +45,7 @@ import time
 import urllib.request
 
 ca_path = sys.argv[1]
+port = sys.argv[2]
 ctx = ssl.create_default_context(cafile=ca_path)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -42,7 +53,7 @@ ctx.maximum_version = ssl.TLSVersion.TLSv1_3
 last_err = None
 for _ in range(50):
     try:
-        with urllib.request.urlopen("https://127.0.0.1:8443/health", context=ctx, timeout=2) as resp:
+        with urllib.request.urlopen(f"https://127.0.0.1:{port}/health", context=ctx, timeout=2) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             print(f"Mock GraphQL server ready: {body}", flush=True)
             assert body["status"] == "ok" and body["tls"] == "TLSv1.3"
@@ -55,7 +66,7 @@ else:
 PY
 
 SIMULATOR_UDID="$(python3 - <<'PY'
-import json, subprocess
+import json, subprocess, sys
 data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
 candidates = []
 for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
@@ -65,11 +76,13 @@ for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
                 candidates.append((runtime, d["name"], d["udid"]))
 assert candidates, "No available iPhone iOS Simulator found"
 runtime, name, udid = candidates[0]
-import sys
 print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
 print(udid)
 PY
 )"
+
+export SIMCTL_CHILD_UNIREQ_GRAPHQL_ENDPOINT="$ENDPOINT"
+export TEST_RUNNER_UNIREQ_GRAPHQL_ENDPOINT="$ENDPOINT"
 
 xcodebuild test \
   -project "$SCRIPT_DIR/UnireqGraphQlSample.xcodeproj" \
