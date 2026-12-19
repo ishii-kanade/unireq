@@ -184,8 +184,13 @@ jobs:
           gradle -p packages/android \
             -PunireqVersion="$VERSION" \
             publishReleasePublicationToStagingRepository \
-            publishReleasePublicationToGitHubPackagesRepository \
             --no-daemon --stacktrace
+
+          # GitHub Packages rejects overwriting an already-published version (HTTP 409)
+          gradle -p packages/android \
+            -PunireqVersion="$VERSION" \
+            publishReleasePublicationToGitHubPackagesRepository \
+            --no-daemon || echo "GitHub Packages publish skipped (version ${VERSION} may already exist)"
 
           mkdir -p dist-android/maven
           cp packages/android/unireq/build/outputs/aar/unireq-release.aar \
@@ -353,6 +358,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          rm -rf artifacts
           if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
             cargo publish
           else
