@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug in unireq (iOS, macOS, Android, KMP, or Rust core)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Which platform or target is affected?
+      options:
+        - iOS (SwiftPM)
+        - macOS (SwiftPM)
+        - Android (AAR)
+        - Kotlin Multiplatform (KMP)
+        - Rust Core (crates.io / source)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: unireq Version
+      placeholder: "e.g. 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS / Xcode / Android Gradle Plugin / Kotlin / Rust versions
+      placeholder: "e.g. iOS 18.2, Xcode 16.2 / Android API 34, AGP 8.7"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and any `HttpError` variant or stack trace.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal code snippet or steps to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: false

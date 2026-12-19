@@ -1,0 +1,40 @@
+name: Feature Request
+description: Propose an improvement or new capability for unireq
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform
+      options:
+        - Cross-Platform (iOS + Android + KMP)
+        - iOS / macOS (SwiftPM)
+        - Android (AAR)
+        - Kotlin Multiplatform (KMP)
+        - Rust Core
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: Describe the mobile networking or security problem you are trying to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should the API or behavior look? Please consider unireq's zero-tokio, zero-serde, TLS 1.3-only design constraints.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+    validations:
+      required: false
