@@ -263,6 +263,25 @@ cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
 3. **Rust (`crates.io`)**:
    - `Cargo.toml` に公開メタデータを設定済みです。GitHub Secrets に `CARGO_REGISTRY_TOKEN` を設定するか、ローカルで `cargo login` → `cargo publish` を実行すると crates.io にも公開されます。
 
+## ブランチ運用・開発フロー
+
+`unireq` は **`main` 保護 + Squash Merge（線形履歴）の GitHub Flow** で運用しています。
+
+- **`main`（保護ブランチ）**: 直接 `git push`・強制プッシュ・削除を GitHub Ruleset で禁止。すべての変更は作業ブランチから Pull Request 経由でマージします。
+- **`maven-repo`（自動管理ブランチ）**: [.github/workflows/release.yml](.github/workflows/release.yml) 専用の公開 Maven 配布用 orphan ブランチ。手動では編集しません。
+- **作業ブランチ命名規則（`<type>/<kebab-topic>`）**:
+  - `feat/<topic>`（機能追加） / `fix/<topic>`（バグ修正） / `security/<topic>`（TLS・セキュリティ強化）
+  - `perf/<topic>`（サイズ・性能改善） / `refactor/<topic>`（リファクタリング） / `test/<topic>`（テスト追加）
+  - `ci/<topic>`（CI 変更） / `docs/<topic>`（ドキュメント更新） / `chore/release-<X.Y.Z>`（リリース準備・マニフェスト同期）
+- **PR ルール & マージ条件**:
+  - PR タイトルは Conventional Commits 形式（例: `feat(tls): ...` / `fix(android): ...`）で記述し、そのまま Squash Merge のコミットタイトルになります。
+  - CI の必須 3 チェック（`Rust Unit Tests & Clippy` / `Android Emulator TLS 1.3 GraphQL E2E` / `iOS Simulator TLS 1.3 GraphQL E2E`）がすべて緑になると **Squash and merge** 可能になり、マージ後に作業ブランチは自動削除されます。
+- **リリース手順**:
+  1. `chore/release-<X.Y.Z>` ブランチで `Cargo.toml` のバージョンを更新し、PR → CI 通過 → Squash Merge。
+  2. `gh workflow run release.yml -f version=<X.Y.Z>` を実行すると、タグ `<X.Y.Z>`・GitHub Release・`maven-repo` 公開・外部インストール検証が完了し、`Package.swift` 更新用の同期 PR（`chore/release-<X.Y.Z>-manifest`）が自動作成されます。
+
+---
+
 ## コントリビュート & ライセンス
 
 コントリビューションの手順や設計原則は [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。
