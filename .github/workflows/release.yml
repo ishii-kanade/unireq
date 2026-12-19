@@ -96,6 +96,14 @@ jobs:
           echo "XCFramework checksum: $CHECKSUM"
           ls -lh dist/unireqFFI.xcframework.zip
 
+          mkdir -p \
+            dist-kmp-libs/aarch64-apple-ios/release \
+            dist-kmp-libs/aarch64-apple-ios-sim/release \
+            dist-kmp-libs/x86_64-apple-ios/release
+          cp target/aarch64-apple-ios/release/libunireq.a dist-kmp-libs/aarch64-apple-ios/release/libunireq.a
+          cp target/aarch64-apple-ios-sim/release/libunireq.a dist-kmp-libs/aarch64-apple-ios-sim/release/libunireq.a
+          cp target/x86_64-apple-ios/release/libunireq.a dist-kmp-libs/x86_64-apple-ios/release/libunireq.a
+
       - name: Upload Apple distribution artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -104,6 +112,13 @@ jobs:
             dist/unireq.swift
             dist/unireqFFI.xcframework.zip
             dist/unireqFFI.xcframework.zip.sha256
+
+      - name: Upload iOS staticlibs for KMP cinterop
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-kmp-libs
+          retention-days: 1
+          path: dist-kmp-libs
 
   build-android:
     name: Build Android Multi-ABI AAR & Maven Repo
@@ -210,9 +225,90 @@ jobs:
           name: android-dist
           path: dist-android
 
+  build-kmp:
+    name: Build & Test KMP Multiplatform Module (Android + iOS cinterop)
+    needs: [build-apple, build-android]
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download iOS staticlibs for cinterop
+        uses: actions/download-artifact@v4
+        with:
+          name: apple-kmp-libs
+          path: dist-kmp-libs
+
+      - name: Download Android Maven staging repo
+        uses: actions/download-artifact@v4
+        with:
+          name: android-dist
+          path: dist-android
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Test on iOS Simulator and publish KMP artifacts to Staging & GitHub Packages
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          for triple in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            test -f "dist-kmp-libs/${triple}/release/libunireq.a"
+          done
+
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      raise SystemExit(0)
+          raise SystemExit("No available iOS iPhone simulator found")
+          PY
+          )"
+
+          gradle -p packages/kmp \
+            -PunireqVersion="$VERSION" \
+            -PunireqAndroidMavenDir="$PWD/dist-android/maven" \
+            -PunireqRustTargetDir="$PWD/dist-kmp-libs" \
+            -PunireqIosSimDevice="$SIM_UDID" \
+            :unireq-kmp:iosSimulatorArm64Test \
+            :unireq-kmp:publishAllPublicationsToStagingRepository \
+            --no-daemon --stacktrace
+
+          gradle -p packages/kmp \
+            -PunireqVersion="$VERSION" \
+            -PunireqAndroidMavenDir="$PWD/dist-android/maven" \
+            -PunireqRustTargetDir="$PWD/dist-kmp-libs" \
+            :unireq-kmp:publishAllPublicationsToGitHubPackagesRepository \
+            --no-daemon || echo "GitHub Packages KMP publish skipped (version ${VERSION} may already exist)"
+
+          mkdir -p dist-kmp/maven
+          cp -R packages/kmp/unireq-kmp/build/staging-maven/io dist-kmp/maven/
+
+      - name: Upload KMP distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmp-dist
+          path: dist-kmp
+
   publish-release:
     name: Publish SwiftPM, Maven Repo & GitHub Release
-    needs: [build-apple, build-android]
+    needs: [build-apple, build-android, build-kmp]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -231,6 +327,12 @@ jobs:
         with:
           name: android-dist
           path: artifacts/android
+
+      - name: Download KMP artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kmp-dist
+          path: artifacts/kmp
 
       - name: Configure git author
         run: |
@@ -253,9 +355,10 @@ jobs:
           fi
 
           cp -R artifacts/android/maven/io "$WORKTREE/"
+          cp -R artifacts/kmp/maven/io "$WORKTREE/"
           git -C "$WORKTREE" add -A
           if ! git -C "$WORKTREE" diff --cached --quiet; then
-            git -C "$WORKTREE" commit -m "chore(maven): publish io.github.ishiikanade:unireq:${VERSION}"
+            git -C "$WORKTREE" commit -m "chore(maven): publish io.github.ishiikanade:unireq & unireq-kmp ${VERSION}"
             git -C "$WORKTREE" push origin maven-repo
           fi
           git worktree remove --force "$WORKTREE"
@@ -360,19 +463,31 @@ jobs:
           - XCFramework slices: \`ios-arm64\`, \`ios-arm64_x86_64-simulator\`, \`macos-arm64_x86_64\`
           - SHA-256: \`${CHECKSUM}\`
 
-          ### Android / KMP (Gradle)
+          ### Kotlin Multiplatform (`commonMain` — Android + iOS)
           \`\`\`kotlin
           repositories {
               google()
               mavenCentral()
               maven("https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo")
           }
+          kotlin {
+              sourceSets {
+                  commonMain.dependencies {
+                      implementation("io.github.ishiikanade:unireq-kmp:${VERSION}")
+                  }
+              }
+          }
+          \`\`\`
+          - Targets: \`androidRelease\`, \`iosArm64\`, \`iosSimulatorArm64\`, \`iosX64\` (embeds \`libunireq.a\` inside iOS \`.klib\` artifacts).
+
+          ### Android (Direct AAR)
+          \`\`\`kotlin
           dependencies {
               implementation("io.github.ishiikanade:unireq:${VERSION}")
           }
           \`\`\`
-          - Bundled Android ABIs: \`arm64-v8a\`, \`armeabi-v7a\`, \`x86_64\`, \`x86\`
-          - Includes transitive \`net.java.dev.jna:jna:5.17.0@aar\` and consumer ProGuard rules.
+          - Bundled 16 KB page-aligned Android ABIs: \`arm64-v8a\`, \`armeabi-v7a\`, \`x86_64\`, \`x86\`
+          - Includes transitive \`net.java.dev.jna:jna:5.17.0@aar\`, zero-config Android platform verifier provider, and consumer ProGuard rules.
           EOF
           )"
 
@@ -504,4 +619,16 @@ jobs:
           done
 
           gh attestation verify "$AAR_FILE" --repo "${{ github.repository }}"
-          echo "Public Android Maven repository, AAR contents & SLSA provenance check PASSED!"
+
+          KMP_BASE="https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo/io/github/ishiikanade"
+          KMP_MODULE="${MAVEN_DIR}/unireq-kmp-${VERSION}.module"
+          curl -fsSL "${KMP_BASE}/unireq-kmp/${VERSION}/unireq-kmp-${VERSION}.module" -o "$KMP_MODULE"
+          for variant in androidReleaseApiElements iosArm64ApiElements iosSimulatorArm64ApiElements iosX64ApiElements; do
+            grep -q "$variant" "$KMP_MODULE"
+          done
+
+          KMP_KLIB="${MAVEN_DIR}/unireq-kmp-iossimulatorarm64-${VERSION}.klib"
+          curl -fsSL "${KMP_BASE}/unireq-kmp-iossimulatorarm64/${VERSION}/unireq-kmp-iossimulatorarm64-${VERSION}.klib" -o "$KMP_KLIB"
+          unzip -l "$KMP_KLIB" | grep -q "libunireq.a"
+
+          echo "Public Android AAR, KMP commonMain/iOS klib & SLSA provenance checks PASSED!"
