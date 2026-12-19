@@ -57,7 +57,7 @@ kotlin {
         configureUnireqCinterop("aarch64-apple-ios-sim")
         if (!simDevice.isNullOrBlank()) {
             testRuns.named("test") {
-                deviceId.set(simDevice)
+                deviceId = simDevice
             }
         }
     }
