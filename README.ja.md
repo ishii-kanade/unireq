@@ -3,7 +3,8 @@
 [![CI](https://github.com/ishii-kanade/unireq/actions/workflows/ci.yml/badge.svg)](https://github.com/ishii-kanade/unireq/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ishii-kanade/unireq?label=release&color=blue)](https://github.com/ishii-kanade/unireq/releases)
 [![SwiftPM](https://img.shields.io/badge/SwiftPM-iOS%2016%2B%20%7C%20macOS%2013%2B-F05138?logo=swift&logoColor=white)](https://github.com/ishii-kanade/unireq/releases)
-[![Android](https://img.shields.io/badge/Android%20%2F%20KMP-API%2026%2B-3DDC84?logo=android&logoColor=white)](https://github.com/ishii-kanade/unireq/tree/maven-repo)
+[![KMP](https://img.shields.io/badge/KMP-commonMain%20(Android%20%2B%20iOS)-7F52FF?logo=kotlin&logoColor=white)](https://github.com/ishii-kanade/unireq/tree/maven-repo)
+[![Android](https://img.shields.io/badge/Android-API%2026%2B%20%7C%2016KB%20Aligned-3DDC84?logo=android&logoColor=white)](https://github.com/ishii-kanade/unireq/tree/maven-repo)
 [![TLS 1.3 Only](https://img.shields.io/badge/TLS-1.3%20Enforced-success)](src/tls.rs)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -20,15 +21,15 @@
 KMP（Kotlin Multiplatform）やクロスプラットフォームのモバイルプロジェクトでは、HTTP クライアントの実装がプラットフォームごとに別個になってしまいがちです。
 
 - たとえば Ktor 等を使っても、実体のエンジンは **Android は OkHttp / iOS は Darwin (`NSURLSession`)** と分離されるため、
-  - TLS バージョン強制や証明書ピン留めの設定方法が OS ごとに異なる
+  - TLS バージョン強制や証明書ピン留め・mTLS の設定方法が OS ごとに異なる
   - タイムアウト・リダイレクト・エラー分類に微妙なプラットフォーム差異が出る
   - ネットワーク周りのセキュリティ要件（平文通信の禁止、TLS 1.3 強制など）を両 OS で同じ基準に保ちづらい
   といった不便さがありました。
 
-**`unireq`** はこの課題を解決するため、**「HTTPS (TLS 1.3) の生バイト列送受信コアだけを 1 つの極小 Rust ライブラリ（UniFFI）に統一する」**アプローチをとっています。
+**`unireq`** はこの課題を解決するため、**「HTTPS (TLS 1.3) の生バイト列送受信コアだけを 1 つの極小 Rust ライブラリ（UniFFI / KMP `cinterop`）に統一する」**アプローチをとっています。
 
-- **非同期ランタイム不使用 (`tokio`-free)**: Rust 側は純粋な同期処理 (`ureq`) に徹し、非同期スケジューリングは各 OS の標準仕組み（Android/KMP は `Dispatchers.IO`、iOS は Swift `Task.detached` 等）に委ねます。
-- **シリアライザ不使用 (`serde`-free ランタイム)**: Rust 側は `Vec<u8>`（`ByteArray` / `Data`）の送受信のみを担当し、JSON / GraphQL / Protobuf 等のシリアライズ・デシリアライズは呼び出し側の Kotlin / Swift に任せます。
+- **非同期ランタイム不使用 (`tokio`-free)**: Rust 側は純粋な同期処理 (`ureq`) に徹し、非同期スケジューリングは各 OS の標準仕組み（Android/KMP は `Dispatchers.IO`、iOS は Swift `Task.detached` 等）に委ねます。通信中の中断は軽量な `CancellationToken` でソケットを即座にシャットダウンします。
+- **シリアライザ不使用 (`serde`-free ランタイム)**: Rust 側は `Vec<u8>`（`ByteArray` / `Data`）の送受信および 64 KiB チャンクのファイルストリーミングのみを担当し、JSON / GraphQL / Protobuf 等のシリアライズ・デシリアライズは呼び出し側の Kotlin / Swift に任せます。
 
 ### 比較表
 
@@ -36,10 +37,10 @@ KMP（Kotlin Multiplatform）やクロスプラットフォームのモバイル
 | --- | --- | --- | --- |
 | 実体エンジン | OS ごとに別エンジン | Rust 単一コア | **Rust 単一コア (`ureq` + `rustls`)** |
 | TLS 1.3 強制 | OS 設定・エンジン依存 | 設定次第（既定では TLS 1.2 も有効） | **コンパイル時＋実行時で TLS 1.3 のみ強制** |
-| 証明書ピン留め / Root CA 指定 | OS ごとに個別実装が必要 | Rust 側で統一可能 | **両 OS 共通 API (`with_custom_root_pem`)** |
-| 非同期ランタイム負荷 | OS 依存 | `tokio` ランタイムを内包（肥大化） | **ゼロ（OS 標準の `Dispatchers.IO` / `Task.detached` に委譲）** |
-| シリアライズ依存 | 任意 | `serde` 等が入りがち | **ゼロ（生バイト列 `Vec<u8>` のみ送受信）** |
-| バイナリサイズ目安 | — | 約 5〜10 MiB 超 | **約 1.23 MiB (macOS) / 約 1.6 MiB (Android `arm64-v8a`)** |
+| 証明書検証・ピン留め・mTLS | OS ごとに個別実装が必要 | Rust 側で統一可能 | **両 OS 共通 API（OS ネイティブ検証 / Root CA / SPKI SHA-256 + バックアップピン / mTLS）** |
+| 非同期ランタイム負荷 | OS 依存 | `tokio` ランタイムを内包（肥大化） | **ゼロ（`Dispatchers.IO` / `Task.detached` + `CancellationToken`）** |
+| シリアライズ依存 | 任意 | `serde` 等が入りがち | **ゼロ（生バイト列 + 64 KiB ファイルストリーミング）** |
+| バイナリサイズ目安 | — | 約 5〜10 MiB 超 | **約 1.35 MiB (macOS) / 約 1.6 MiB (Android `arm64-v8a`・16 KB ページ対応)** |
 
 ---
 
@@ -47,14 +48,16 @@ KMP（Kotlin Multiplatform）やクロスプラットフォームのモバイル
 
 ```mermaid
 flowchart TD
-    IOS["iOS / macOS App (Swift Codable + Task.detached)"]
-    AND["Android / KMP App (Kotlin Serialization / org.json + Dispatchers.IO)"]
-    FFI["UniFFI Boundary (Zero-copy-friendly raw bytes: Data / ByteArray)"]
-    CORE["unireq Rust Core (Sync ureq Agent + Keep-Alive Pool)"]
-    SEC["URL Guard (Reject http:// & HTTPS->HTTP downgrade)"]
-    TLS["rustls (TLS 1.3 Only, TLS 1.2 compiled out) + ring"]
-    CA["CertVerifierSource (webpki-roots default / Custom Root CA PEM)"]
+    KMP["KMP commonMain (unireq-kmp: suspend + Coroutine 自動キャンセル)"]
+    IOS["iOS / macOS App (SwiftPM Unireq + Codable + Task.detached)"]
+    AND["Android App (UniFFI AAR + Dispatchers.IO)"]
+    FFI["UniFFI / Kotlin Native cinterop (生バイト列 + CancellationToken + 64 KiB ストリーム)"]
+    CORE["unireq Rust Core (同期 ureq Agent + Keep-Alive Pool + ClientOptions)"]
+    SEC["URL & リダイレクトガード (http:// 拒否 / ダウングレード遮断 / 機密ヘッダー除去)"]
+    TLS["rustls (TLS 1.3 専用・TLS 1.2 コンパイル除外) + ring + mTLS"]
+    CA["CertVerifierSource (webpki-roots / OS PlatformVerifier / Root CA / SPKI ピン)"]
 
+    KMP --> FFI
     IOS --> FFI
     AND --> FFI
     FFI --> CORE
@@ -67,42 +70,9 @@ flowchart TD
 
 ## インストール方法
 
-### iOS / macOS（Swift Package Manager）
+### Kotlin Multiplatform（`commonMain` 1 行導入 — Android + iOS 対応）
 
-Xcode の **Add Package Dependencies** にリポジトリ URL を指定するか、`Package.swift` に以下を追加します（`ios-arm64` / `ios-arm64_x86_64-simulator` / `macos-arm64_x86_64` の Universal XCFramework が自動で取得されます）。
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.1.0")
-]
-```
-
-```swift
-import Foundation
-import Unireq
-
-let client = Client()
-let response = try await Task.detached {
-    try client.send(
-        request: HttpRequest(
-            url: "https://api.example.com/graphql",
-            method: .post,
-            headers: ["Content-Type": "application/json"],
-            body: Data("{\"query\":\"{ viewer { id } }\"}".utf8)
-        )
-    )
-}.value
-
-// カスタム Root CA ピン留め（PEM 形式・TLS 1.3 / X.509 / SAN 検証は完全維持）
-let pinnedClient = try Client.withCustomRootPem(
-    rootCaPem: caCertData,
-    defaultTimeoutMs: 15_000
-)
-```
-
-### Android / KMP（Gradle Kotlin DSL）
-
-公開 Maven リポジトリ（認証不要）からそのまま導入できます。AAR には 4 ABI（`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`）の `libunireq.so`・UniFFI Kotlin バインディング・JNA `@aar` 依存・R8/ProGuard ルールがすべて同梱されています。
+公式 KMP モジュール **`io.github.ishiikanade:unireq-kmp:0.2.0`** を `commonMain` に追加するだけで、Swift ブリッジ不要で Android（AAR）と iOS（`.klib` 内に `libunireq.a` を同梱した Kotlin/Native `cinterop`）の両方から直接利用できます。
 
 ```kotlin
 // settings.gradle.kts
@@ -114,154 +84,114 @@ dependencyResolutionManagement {
     }
 }
 
-// app/build.gradle.kts (または KMP の androidMain)
-dependencies {
-    implementation("io.github.ishiikanade:unireq:0.1.0")
-}
-```
-
-```kotlin
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import uniffi.unireq.Client
-import uniffi.unireq.HttpMethod
-import uniffi.unireq.HttpRequest
-
-val client = Client()
-val response = withContext(Dispatchers.IO) {
-    client.send(
-        HttpRequest(
-            url = "https://api.example.com/graphql",
-            method = HttpMethod.POST,
-            headers = mapOf("Content-Type" to "application/json"),
-            body = """{"query":"{ viewer { id } }"}""".encodeToByteArray(),
-        )
-    )
-}
-```
-
-### KMP (`commonMain`) での統一ラッパー例
-
-```kotlin
-// commonMain
-interface SecureTransport {
-    suspend fun postJson(url: String, payload: ByteArray): Pair<Int, ByteArray>
-}
-
-// androidMain (unireq AAR を呼び出すだけ)
-class AndroidUnireqTransport(private val client: uniffi.unireq.Client = uniffi.unireq.Client()) : SecureTransport {
-    override suspend fun postJson(url: String, payload: ByteArray) = withContext(Dispatchers.IO) {
-        val res = client.send(
-            HttpRequest(url, HttpMethod.POST, mapOf("Content-Type" to "application/json"), payload)
-        )
-        res.status.toInt() to res.body
+// shared/build.gradle.kts
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            implementation("io.github.ishiikanade:unireq-kmp:0.2.0")
+        }
     }
 }
-// iosMain 側も同じ unireq SwiftPM (`Unireq.Client`) を DI するだけで TLS 1.3 挙動が完全一致します。
 ```
 
-> GitHub Releases（[Releases](https://github.com/ishii-kanade/unireq/releases)）からも `unireqFFI.xcframework.zip` / `unireq-0.1.0.aar` を直接ダウンロードでき、GitHub Packages Maven（`https://maven.pkg.github.com/ishii-kanade/unireq`）にも同時公開されます。
+```kotlin
+import io.github.ishiikanade.unireq.kmp.HttpMethod
+import io.github.ishiikanade.unireq.kmp.HttpRequest
+import io.github.ishiikanade.unireq.kmp.UnireqClient
 
----
+// Dispatchers.IO 上で実行され、Coroutine キャンセル時は Rust ソケットも即時中断されます
+val client = UnireqClient() // withPlatformVerifier() / withSpkiPins(...) / withClientIdentity(...) も共通 API
 
-## セキュリティ設計・技術スタック
+val response = client.send(
+    HttpRequest(
+        url = "https://api.example.com/graphql",
+        method = HttpMethod.POST,
+        headers = mapOf("Content-Type" to "application/json"),
+        body = """{"query":"{ viewer { id } }"}""".encodeToByteArray(),
+    )
+)
+val cookies = response.setCookies() // 複数 Set-Cookie をカンマ破損せずそのまま取得
+```
 
-| 項目 | 採用技術・仕様 |
-| --- | --- |
-| HTTP クライアント | `ureq` (`default-features = false`、`Agent` による Keep-Alive コネクションプール再利用) |
-| TLS バックエンド | `rustls` (`default-features = false, features = ["ring", "std"]`) — **TLS 1.2 をコンパイル時から除外し、実行時設定でも TLS 1.3 のみを強制** |
-| 暗号プロバイダ | `ring`（バイナリサイズとモバイルクロスコンパイル安定性重視） |
-| 証明書検証 | デフォルトは `webpki-roots`（`src/tls.rs` の `CertVerifierSource` で抽象化し、将来 `rustls-platform-verifier` へ差し替えやすい構造）。さらに `Client::with_custom_root_pem` で Root CA ピン留めに対応 |
-| 平文通信の遮断 | `http://` や非 HTTPS スキームはリクエスト実行前のバリデーションで即座に `HttpError::InsecureUrl` として拒否。`https_only(true)` により HTTPS → HTTP のリダイレクトダウングレードも遮断 |
-| FFI | `uniffi` proc-macro 方式（`#[uniffi::export]` / `uniffi::setup_scaffolding!()`、`.udl`・`build.rs` 不使用） |
-| リリース最適化 | `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`（Android `arm64-v8a` `.so` 約 **1.6 MiB** / macOS `.dylib` 約 **1.23 MiB**） |
+### iOS / macOS（Swift Package Manager）
+
+Xcode の **Add Package Dependencies** にリポジトリ URL を指定するか、`Package.swift` に以下を追加します（`ios-arm64` / `ios-arm64_x86_64-simulator` / `macos-arm64_x86_64` の Universal XCFramework が自動で取得されます）。
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.2.0")
+]
+```
+
+```swift
+import Foundation
+import Unireq
+
+let client = try Client.withPlatformVerifier(defaultTimeoutMs: 15_000)
+let token = CancellationToken()
+
+let response = try await withTaskCancellationHandler {
+    try await Task.detached {
+        try client.sendCancellable(
+            request: HttpRequest(
+                url: "https://api.example.com/graphql",
+                method: .post,
+                headers: ["Content-Type": "application/json"],
+                body: Data("{\"query\":\"{ viewer { id } }\"}".utf8)
+            ),
+            token: token
+        )
+    }.value
+} onCancel: {
+    token.cancel()
+}
+```
+
+### Android（直接 AAR 導入）
+
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    implementation("io.github.ishiikanade:unireq:0.2.0")
+}
+```
+
+AAR には Android 15+ 必須の **16 KB ページサイズアラインメント済み** 4 ABI（`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`）の `libunireq.so`・UniFFI Kotlin バインディング・JNA `@aar` 依存・設定不要の Android Platform Verifier 自動初期化（`UnireqInitProvider`）・R8/ProGuard ルールがすべて同梱されています。
+
+> GitHub Releases（[Releases](https://github.com/ishii-kanade/unireq/releases)）には **SLSA ビルド証明（Provenance）付き**で `unireqFFI.xcframework.zip` / `unireq-0.2.0.aar` が添付され、GitHub Packages Maven にも同時公開されます。
 
 ---
 
 ## エクスポート API（UniFFI）
 
-- **`HttpMethod`**: `Get`, `Post`, `Put`, `Delete`, `Patch`
+- **`HttpMethod`**: `Get`, `Post`, `Put`, `Delete`, `Patch`, `Head`, `Options`
+- **`HttpHeader`**: `{ name: String, value: String }`
 - **`HttpRequest`**: `{ url, method, headers: HashMap<String, String>, body: Option<Vec<u8>>, timeout_ms: Option<u64> }`
-- **`HttpResponse`**: `{ status: u16, headers: HashMap<String, String>, body: Vec<u8> }`
-- **`HttpError`**: `InsecureUrl`, `InvalidUrl`, `InvalidHeader`, `Timeout`, `TlsError`, `NetworkError`（各バリアントに `reason: String` を保持）
+- **`HttpResponse`**: `{ status: u16, headers: HashMap<String, String>, header_entries: Vec<HttpHeader>, body: Vec<u8> }`
+- **`ClientOptions`**: `{ timeout_ms, connect_timeout_ms, read_timeout_ms, max_redirects, max_response_body_bytes, user_agent }`
+- **`DownloadResult` / `TransferProgress`**: 64 KiB チャンクのファイルストリーミング結果と進捗コールバック
+- **`CancellationToken`**: 通信中リクエストの即時ソケット中断 (`new()`, `cancel()`, `is_cancelled()`)
+- **`HttpError`**: `InsecureUrl`, `InvalidUrl`, `InvalidHeader`, `Timeout`, `TlsError`, `NetworkError`, `ResponseTooLarge { limit_bytes, reason }`, `Cancelled`
 - **`Client`**:
-  - `Client::new()` — デフォルト 30 秒タイムアウト、`webpki-roots`
-  - `Client::with_timeout(default_timeout_ms)` — カスタムタイムアウト、`webpki-roots`
-  - `Client::with_custom_root_pem(root_ca_pem, default_timeout_ms)` — PEM 形式のカスタム Root CA ピン留め（TLS 1.3・証明書チェーン・SAN 検証は完全維持）
-  - `Client::default_timeout_ms()`
-  - `Client::send(request) -> Result<HttpResponse, HttpError>`
+  - `new()` / `with_timeout(ms)` / `with_options(options)`
+  - `with_platform_verifier(ms)` / `with_platform_verifier_and_options(options)` — OS ネイティブ証明書検証（Apple `SecTrust` / Android `X509TrustManager`）
+  - `with_custom_root_pem(pem, ms)` / `with_custom_root_pem_and_options(pem, options)` — Root CA PEM ピン留め
+  - `with_spki_pins(pins, ms)` / `with_custom_root_and_spki_pins(pem, pins, ms)` — SPKI SHA-256 公開鍵ピン留め（バックアップピン対応）
+  - `with_client_identity(cert_chain_pem, private_key_pem, root_ca_pem, ms)` — Mutual TLS (mTLS) クライアント証明書認証
+  - `send(request)` / `send_cancellable(request, token)`
+  - `download_to_file(request, destination_path, progress)` / `upload_from_file(request, source_path, progress)`
 
 ---
 
 ## E2E テスト & サンプルアプリ構成（GitHub Actions CI）
 
-ローカルにエミュレーター／シミュレーター環境を構築しなくても動作検証できるよう、GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）上で **Rust 単体テスト + Android 実エミュレーター E2E + iOS 実シミュレーター E2E** の 3 ジョブを自動実行しています。
+GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）上で **Rust 単体テスト＋肥大化ガード / Android 実エミュレーター E2E＋16 KB ELF 検証＋KMP `androidMain` 検証 / iOS 実シミュレーター E2E＋KMP `iosSimulatorArm64Test`** の 3 ジョブを自動実行しています。
 
-### 共通モックサーバー (`examples/mock-graphql-server/`)
-- `server.py`: Python 標準ライブラリのみで動作する **TLS 1.3 専用**モック GraphQL サーバー（`minimum_version = maximum_version = TLSv1_3`）。`GET /health` と `POST /graphql`（`GetSecurityDashboard` クエリに対し `viewer`, `securityRuntime`, `projects` を返却）を提供。
-- `gen_certs.sh`: 実行ごとに一時的な ECDSA P-256 Root CA とサーバー証明書（`SAN: DNS:localhost, IP:127.0.0.1, IP:10.0.2.2`）を生成し、公開 Root CA 証明書のみを Android `assets/` と iOS `Resources/` へコピー（秘密鍵は Git やアプリバンドルに含めません）。
-
-### 1. Rust 単体テスト（`rust-test` / `ubuntu-latest`）
-外部ネットワーク不要のオフラインテスト 11 件＋`cargo clippy --all-targets -- -D warnings` を実行：
-- `http://`・大文字 `HTTP://`・`ftp://`・`ws://` のネットワーク実行前即時拒否 (`InsecureUrl`)
-- 不正 URL (`InvalidUrl`)・不正ヘッダー名・CRLF インジェクション (`InvalidHeader`) の拒否
-- ローカル TLS 1.3 サーバーでの `GET/POST/PUT/DELETE/PATCH`・ヘッダー・非 UTF-8 生バイナリ送受信・404 ステータス透過
-- 単一 TCP/TLS 1.3 接続での Keep-Alive コネクションプール再利用
-- ClientHello の `supported_versions` が TLS 1.3 (`0x0304`) のみであることの検証および TLS 1.2 ServerHello の拒否 (`TlsError`)
-- HTTPS → HTTP リダイレクトダウングレード拒否 (`InsecureUrl`)
-- デフォルト `webpki-roots` クライアントによる未信頼証明書拒否 (`TlsError`)
-- カスタム Root CA PEM の不正入力拒否および IP リテラル SAN (`https://127.0.0.1:...`) 疎通
-- リクエストタイムアウト (`Timeout`)
-
-### 2. Android 実エミュレーター E2E（`android-emulator-e2e` / `ubuntu-latest` + KVM）
-`cargo-ndk` で `x86_64` / `arm64-v8a` の `libunireq.so` をビルドし、[`reactivecircus/android-emulator-runner@v2`](https://github.com/reactivecircus/android-emulator-runner)（`API 34`, `aosp_atd`, `x86_64`）上で [Android GraphQL サンプルアプリ](examples/android-graphql-sample/) の Instrumented Test（Espresso）を実行：
-1. **`fetchesAndParsesGraphQlOverTls13AndRendersUi`**: エミュレーターから `https://10.0.2.2:8443/graphql` へ `unireq`（`Dispatchers.IO`）経由で TLS 1.3 GraphQL リクエストを送信し、Kotlin 側で JSON パースした項目（`ishii-kanade`, `TLSv1.3`, `rustls + ring`, `unireq`, `graphql-mobile-gateway`）が `MainActivity` 画面に描画されることを Espresso で検証。
-2. **`rejectsPlaintextHttpViaUniFfiOnEmulator`**: `http://10.0.2.2:8443/graphql` が UniFFI 境界越しに即座に `HttpException.InsecureUrl` をスローすることを検証。
-3. **`rejectsUntrustedCertWithDefaultWebPkiClientOnEmulator`**: デフォルトの `webpki-roots` クライアントが未信頼のモック CA 証明書を `HttpException.TlsException` で拒否することを検証。
-
-### 3. iOS 実シミュレーター E2E（`ios-simulator-e2e` / `macos-15` 無料ランナー）
-[scripts/build-ios-xcframework.sh](scripts/build-ios-xcframework.sh) で `aarch64-apple-ios` / `aarch64-apple-ios-sim` 向け `unireqFFI.xcframework` と Swift バインディングを生成し、XcodeGen で [iOS SwiftUI GraphQL サンプルアプリ](examples/ios-graphql-sample/) をビルドして iOS Simulator 上で `xcodebuild test`（XCTest + XCUITest）を実行：
-1. **`UnireqGraphQlSampleTests.testFetchesAndDecodesGraphQlOverTls13OnSimulator`**: シミュレーターから `https://localhost:<port>/graphql` へ `unireq`（`Task.detached`）経由で TLS 1.3 GraphQL クエリを送信し、Swift 標準の `JSONDecoder` (`Codable`) でデコードできることを検証。
-2. **`UnireqGraphQlSampleTests.testRejectsPlaintextHttpViaUniFfiOnSimulator`**: `http://localhost:<port>/graphql` が UniFFI 経由で `HttpError.InsecureUrl` をスローすることを検証。
-3. **`UnireqGraphQlSampleTests.testRejectsUntrustedCertWithDefaultWebPkiClientOnSimulator`**: デフォルトの `webpki-roots` クライアントが未信頼のモック CA 証明書を `HttpError.TlsError` で拒否することを検証。
-4. **`UnireqGraphQlSampleUITests.testRendersFetchedGraphQlDashboardOverTls13`**: SwiftUI アプリを実シミュレーター上で起動し、取得・パースした GraphQL ダッシュボード（`HTTP 200`, `ishii-kanade`, `TLSv1.3`, `rustls + ring`, `unireq`, `graphql-mobile-gateway`）が画面上に表示されることを XCUITest で検証。
+1. **Rust 単体テスト・Clippy・サイズ/依存ガード（`rust-test` / `ubuntu-latest`）**: オフラインテスト 20 件（平文拒否・TLS 1.3 強制 / TLS 1.2 拒否・クロスオリジンリダイレクト機密ヘッダー除去・SPKI ピン留め・mTLS・複数 `Set-Cookie`・`HEAD`/`OPTIONS`・`ClientOptions`・`ResponseTooLarge`・通信中キャンセル・64 KiB ファイルストリーミング・OS Platform Verifier・`kmp_ffi`）に加え、`scripts/check-bloat-and-size.sh` で `tokio`/`serde`/`tls12` 不使用とバイナリサイズ上限を検証。
+2. **Android 実エミュレーター E2E（`android-emulator-e2e` / `ubuntu-latest` + KVM）**: `scripts/check-elf-16kb.py` で 16 KB ELF ページアラインメントを検証後、[`reactivecircus/android-emulator-runner@v2`](https://github.com/reactivecircus/android-emulator-runner)（API 34）上で Espresso テスト 4 件（TLS 1.3 GraphQL 取得・UI 描画・平文拒否・`webpki-roots` および Android `X509TrustManager` による未信頼証明書拒否）と `packages/android` AAR / `packages/kmp` `androidMain` ビルドを検証。
+3. **iOS 実シミュレーター E2E & KMP iOS テスト（`ios-simulator-e2e` / `macos-15`）**: [scripts/build-ios-xcframework.sh](scripts/build-ios-xcframework.sh) で XCFramework を生成し、SwiftUI サンプルの XCTest 4 件（Apple `SecTrust` 検証含む）＋ XCUITest 1 件に加え、`packages/kmp` の `iosSimulatorArm64Test`（`cinterop` + 同梱 `libunireq.a`）を実シミュレーター上で実行。
 
 ---
-
-## ローカル開発コマンド
-
-```bash
-# Rust ユニットテスト & Lint
-cargo test
-cargo clippy --all-targets -- -D warnings
-
-# サイズ最適化リリースビルド
-cargo build --release
-
-# Kotlin バインディング生成（[profile.release] は strip = true のため debug ビルドを使用）
-cargo build --lib
-cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
-  --library target/debug/libunireq.dylib \
-  --language kotlin \
-  --out-dir examples/android-graphql-sample/app/src/main/java \
-  --no-format
-
-# iOS XCFramework + Swift バインディング生成（Xcode が入った macOS 環境）
-./scripts/build-ios-xcframework.sh
-```
-
----
-
-## ライブラリの公開・リリース手順
-
-[.github/workflows/release.yml](.github/workflows/release.yml) の `workflow_dispatch` を実行（例: `gh workflow run release.yml -f version=0.1.0`）すると、以下が全自動でビルド・公開・利用者側インストール検証まで完了します。
-
-1. **iOS / macOS (`Swift Package Manager`)**:
-   - `ios-arm64` + `ios-arm64_x86_64-simulator` + `macos-arm64_x86_64` の Universal `unireqFFI.xcframework.zip` と SHA-256 チェックサムを生成し、ルート `Package.swift` + `Sources/Unireq/unireq.swift` を更新して SemVer タグ（`0.1.0`）および GitHub Release を作成。
-2. **Android / KMP（公開 Maven リポジトリ / GitHub Packages / GitHub Releases）**:
-   - `packages/android/` から 4 ABI 同梱の `unireq-<version>.aar` をビルドし、`maven-repo` ブランチ・GitHub Packages Maven・GitHub Releases へ同時公開。
-3. **Rust (`crates.io`)**:
-   - `Cargo.toml` に公開メタデータを設定済みです。GitHub Secrets に `CARGO_REGISTRY_TOKEN` を設定するか、ローカルで `cargo login` → `cargo publish` を実行すると crates.io にも公開されます。
 
 ## ブランチ運用・開発フロー
 
@@ -269,16 +199,9 @@ cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
 
 - **`main`（保護ブランチ）**: 直接 `git push`・強制プッシュ・削除を GitHub Ruleset で禁止。すべての変更は作業ブランチから Pull Request 経由でマージします。
 - **`maven-repo`（自動管理ブランチ）**: [.github/workflows/release.yml](.github/workflows/release.yml) 専用の公開 Maven 配布用 orphan ブランチ。手動では編集しません。
-- **作業ブランチ命名規則（`<type>/<kebab-topic>`）**:
-  - `feat/<topic>`（機能追加） / `fix/<topic>`（バグ修正） / `security/<topic>`（TLS・セキュリティ強化）
-  - `perf/<topic>`（サイズ・性能改善） / `refactor/<topic>`（リファクタリング） / `test/<topic>`（テスト追加）
-  - `ci/<topic>`（CI 変更） / `docs/<topic>`（ドキュメント更新） / `chore/release-<X.Y.Z>`（リリース準備・マニフェスト同期）
-- **PR ルール & マージ条件**:
-  - PR タイトルは Conventional Commits 形式（例: `feat(tls): ...` / `fix(android): ...`）で記述し、そのまま Squash Merge のコミットタイトルになります。
-  - CI の必須 3 チェック（`Rust Unit Tests & Clippy` / `Android Emulator TLS 1.3 GraphQL E2E` / `iOS Simulator TLS 1.3 GraphQL E2E`）がすべて緑になると **Squash and merge** 可能になり、マージ後に作業ブランチは自動削除されます。
-- **リリース手順**:
-  1. `chore/release-<X.Y.Z>` ブランチで `Cargo.toml` のバージョンを更新し、PR → CI 通過 → Squash Merge。
-  2. `gh workflow run release.yml -f version=<X.Y.Z>` を実行すると、タグ `<X.Y.Z>`・GitHub Release・`maven-repo` 公開・外部インストール検証が完了し、`Package.swift` 更新用の同期 PR（`chore/release-<X.Y.Z>-manifest`）が自動作成されます。
+- **作業ブランチ命名規則（`<type>/<kebab-topic>`）**: `feat/`, `fix/`, `security/`, `perf/`, `refactor/`, `test/`, `ci/`, `docs/`, `chore/release-<X.Y.Z>`
+- **PR ルール & 自動マージ**: Conventional Commits 形式の PR タイトルを付け、必須 CI 3 チェック通過後に **Squash and merge**（作業ブランチ自動削除）。
+- **リリース手順**: `chore/release-<X.Y.Z>` PR マージ後に `gh workflow run release.yml -f version=<X.Y.Z>` を実行すると、Apple XCFramework・Android AAR・KMP `unireq-kmp`・SLSA Provenance・外部検証まで全自動で完了し、`Package.swift` 同期用 PR が自動作成されます。
 
 ---
 
