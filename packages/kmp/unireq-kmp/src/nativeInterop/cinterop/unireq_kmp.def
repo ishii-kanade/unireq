@@ -1,0 +1,3 @@
+headers = unireq_kmp.h
+package = io.github.ishiikanade.unireq.kmp.cinterop
+linkerOpts = -framework Security -framework CoreFoundation

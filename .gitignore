@@ -19,3 +19,8 @@ packages/android/local.properties
 packages/android/unireq/build/
 packages/android/unireq/src/main/jniLibs/
 packages/android/unireq/src/main/java/uniffi/
+packages/kmp/.gradle/
+packages/kmp/build/
+packages/kmp/local.properties
+packages/kmp/unireq-kmp/build/
+packages/kmp/kotlin-js-store/

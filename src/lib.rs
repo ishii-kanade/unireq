@@ -1,5 +1,6 @@
 mod cancel;
 mod client;
+mod kmp_ffi;
 mod tls;
 mod types;
 
