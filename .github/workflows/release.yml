@@ -463,7 +463,7 @@ jobs:
           - XCFramework slices: \`ios-arm64\`, \`ios-arm64_x86_64-simulator\`, \`macos-arm64_x86_64\`
           - SHA-256: \`${CHECKSUM}\`
 
-          ### Kotlin Multiplatform (`commonMain` — Android + iOS)
+          ### Kotlin Multiplatform (\`commonMain\` — Android + iOS)
           \`\`\`kotlin
           repositories {
               google()
@@ -623,12 +623,14 @@ jobs:
           KMP_BASE="https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo/io/github/ishiikanade"
           KMP_MODULE="${MAVEN_DIR}/unireq-kmp-${VERSION}.module"
           curl -fsSL "${KMP_BASE}/unireq-kmp/${VERSION}/unireq-kmp-${VERSION}.module" -o "$KMP_MODULE"
-          for variant in androidReleaseApiElements iosArm64ApiElements iosSimulatorArm64ApiElements iosX64ApiElements; do
+          for variant in releaseApiElements-published iosArm64ApiElements-published iosSimulatorArm64ApiElements-published iosX64ApiElements-published; do
             grep -q "$variant" "$KMP_MODULE"
           done
 
-          KMP_KLIB="${MAVEN_DIR}/unireq-kmp-iossimulatorarm64-${VERSION}.klib"
-          curl -fsSL "${KMP_BASE}/unireq-kmp-iossimulatorarm64/${VERSION}/unireq-kmp-iossimulatorarm64-${VERSION}.klib" -o "$KMP_KLIB"
-          unzip -l "$KMP_KLIB" | grep -q "libunireq.a"
+          for target in iosarm64 iossimulatorarm64 iosx64; do
+            KMP_KLIB="${MAVEN_DIR}/unireq-kmp-${target}-${VERSION}-cinterop-unireqKmp.klib"
+            curl -fsSL "${KMP_BASE}/unireq-kmp-${target}/${VERSION}/unireq-kmp-${target}-${VERSION}-cinterop-unireqKmp.klib" -o "$KMP_KLIB"
+            unzip -l "$KMP_KLIB" | grep -q "libunireq.a"
+          done
 
-          echo "Public Android AAR, KMP commonMain/iOS klib & SLSA provenance checks PASSED!"
+          echo "Public Android AAR, KMP commonMain/iOS cinterop klibs & SLSA provenance checks PASSED!"
