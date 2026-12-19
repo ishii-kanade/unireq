@@ -13,3 +13,9 @@ examples/ios-graphql-sample/*.xcodeproj
 examples/ios-graphql-sample/Generated/
 examples/ios-graphql-sample/Frameworks/
 examples/ios-graphql-sample/Resources/mock_root_ca.pem
+packages/android/.gradle/
+packages/android/build/
+packages/android/local.properties
+packages/android/unireq/build/
+packages/android/unireq/src/main/jniLibs/
+packages/android/unireq/src/main/java/uniffi/

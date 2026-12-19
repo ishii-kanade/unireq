@@ -1,0 +1,427 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer version without 'v' prefix (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-apple:
+    name: Build Universal Apple XCFramework (iOS + macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust with Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            aarch64-apple-ios,
+            aarch64-apple-ios-sim,
+            x86_64-apple-ios,
+            aarch64-apple-darwin,
+            x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> tools/uniffi-bindgen/target
+
+      - name: Build static libraries and package XCFramework
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+
+          # Unstripped host library for UniFFI metadata extraction
+          cargo build --lib
+
+          # Release static libraries for iOS device, iOS Simulator (arm64 + x86_64), and macOS (arm64 + x86_64)
+          cargo build --release --target aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios-sim
+          cargo build --release --target x86_64-apple-ios
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/swift" "$STAGE/headers" "$STAGE/ios-sim" "$STAGE/macos" dist
+
+          cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
+            --library target/debug/libunireq.dylib \
+            --language swift \
+            --out-dir "$STAGE/swift" \
+            --no-format
+
+          cp "$STAGE/swift/unireq.swift" dist/unireq.swift
+          cp "$STAGE/swift/unireqFFI.h" "$STAGE/headers/unireqFFI.h"
+          cp "$STAGE/swift/unireqFFI.modulemap" "$STAGE/headers/module.modulemap"
+
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libunireq.a \
+            target/x86_64-apple-ios/release/libunireq.a \
+            -output "$STAGE/ios-sim/libunireq.a"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/libunireq.a \
+            target/x86_64-apple-darwin/release/libunireq.a \
+            -output "$STAGE/macos/libunireq.a"
+
+          rm -rf dist/unireqFFI.xcframework dist/unireqFFI.xcframework.zip
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libunireq.a -headers "$STAGE/headers" \
+            -library "$STAGE/ios-sim/libunireq.a" -headers "$STAGE/headers" \
+            -library "$STAGE/macos/libunireq.a" -headers "$STAGE/headers" \
+            -output dist/unireqFFI.xcframework
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            dist/unireqFFI.xcframework \
+            dist/unireqFFI.xcframework.zip
+
+          CHECKSUM="$(swift package compute-checksum dist/unireqFFI.xcframework.zip)"
+          echo "$CHECKSUM" > dist/unireqFFI.xcframework.zip.sha256
+          echo "XCFramework checksum: $CHECKSUM"
+          ls -lh dist/unireqFFI.xcframework.zip
+
+      - name: Upload Apple distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-dist
+          path: |
+            dist/unireq.swift
+            dist/unireqFFI.xcframework.zip
+            dist/unireqFFI.xcframework.zip.sha256
+
+  build-android:
+    name: Build Android Multi-ABI AAR & Maven Repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            aarch64-linux-android,
+            armv7-linux-androideabi,
+            x86_64-linux-android,
+            i686-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> tools/uniffi-bindgen/target
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        run: cargo binstall --no-confirm cargo-ndk
+
+      - name: Configure Android NDK
+        run: |
+          if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            NDK_PATH="$ANDROID_NDK_ROOT"
+          else
+            NDK_PATH="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_PATH" ]; then
+            yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_PATH="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Cross-compile unireq for all 4 Android ABIs
+        run: |
+          cargo ndk --platform 26 \
+            -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 \
+            -o packages/android/unireq/src/main/jniLibs \
+            build --release
+          ls -lh packages/android/unireq/src/main/jniLibs/*/libunireq.so
+
+      - name: Generate Kotlin UniFFI bindings
+        run: |
+          cargo build --lib
+          cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
+            --library target/debug/libunireq.so \
+            --language kotlin \
+            --out-dir packages/android/unireq/src/main/java \
+            --no-format
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build AAR and publish to Staging & GitHub Packages
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ inputs.version }}"
+          gradle -p packages/android \
+            -PunireqVersion="$VERSION" \
+            publishReleasePublicationToStagingRepository \
+            publishReleasePublicationToGitHubPackagesRepository \
+            --no-daemon --stacktrace
+
+          mkdir -p dist-android/maven
+          cp packages/android/unireq/build/outputs/aar/unireq-release.aar \
+            "dist-android/unireq-${VERSION}.aar"
+          cp -R packages/android/unireq/build/staging-maven/io dist-android/maven/
+          ls -lh "dist-android/unireq-${VERSION}.aar"
+
+      - name: Upload Android distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: dist-android
+
+  publish-release:
+    name: Publish SwiftPM, Maven Repo & GitHub Release
+    needs: [build-apple, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download Apple artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: apple-dist
+          path: artifacts/apple
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-dist
+          path: artifacts/android
+
+      - name: Configure git author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Publish public Maven repository to maven-repo branch
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          WORKTREE="/tmp/maven-repo-worktree"
+          rm -rf "$WORKTREE"
+
+          if git ls-remote --exit-code --heads origin maven-repo >/dev/null 2>&1; then
+            git fetch origin maven-repo
+            git worktree add "$WORKTREE" origin/maven-repo
+            git -C "$WORKTREE" checkout -B maven-repo
+          else
+            git worktree add --orphan -b maven-repo "$WORKTREE"
+          fi
+
+          cp -R artifacts/android/maven/io "$WORKTREE/"
+          git -C "$WORKTREE" add -A
+          if ! git -C "$WORKTREE" diff --cached --quiet; then
+            git -C "$WORKTREE" commit -m "chore(maven): publish io.github.ishiikanade:unireq:${VERSION}"
+            git -C "$WORKTREE" push origin maven-repo
+          fi
+          git worktree remove --force "$WORKTREE"
+
+      - name: Update Package.swift and Sources/Unireq/unireq.swift and tag release
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          CHECKSUM="$(tr -d '[:space:]' < artifacts/apple/unireqFFI.xcframework.zip.sha256)"
+
+          mkdir -p Sources/Unireq
+          cp artifacts/apple/unireq.swift Sources/Unireq/unireq.swift
+
+          cat > Package.swift <<EOF
+          // swift-tools-version: 5.9
+          import PackageDescription
+
+          let package = Package(
+              name: "Unireq",
+              platforms: [
+                  .iOS(.v16),
+                  .macOS(.v13),
+              ],
+              products: [
+                  .library(
+                      name: "Unireq",
+                      targets: ["Unireq"]
+                  ),
+              ],
+              targets: [
+                  .target(
+                      name: "Unireq",
+                      dependencies: ["unireqFFI"],
+                      path: "Sources/Unireq",
+                      linkerSettings: [
+                          .linkedFramework("Security"),
+                      ]
+                  ),
+                  .binaryTarget(
+                      name: "unireqFFI",
+                      url: "https://github.com/ishii-kanade/unireq/releases/download/${VERSION}/unireqFFI.xcframework.zip",
+                      checksum: "${CHECKSUM}"
+                  ),
+              ]
+          )
+          EOF
+
+          git add Package.swift Sources/Unireq/unireq.swift
+          if ! git diff --cached --quiet; then
+            git commit -m "release: publish SwiftPM manifest for unireq ${VERSION}"
+            git push origin main
+          fi
+
+          git tag -f -a "${VERSION}" -m "unireq ${VERSION}"
+          git push -f origin "${VERSION}"
+
+      - name: Create GitHub Release with XCFramework & AAR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          CHECKSUM="$(tr -d '[:space:]' < artifacts/apple/unireqFFI.xcframework.zip.sha256)"
+          AAR_PATH="artifacts/android/unireq-${VERSION}.aar"
+
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release delete "${VERSION}" --yes
+          fi
+
+          gh release create "${VERSION}" \
+            artifacts/apple/unireqFFI.xcframework.zip \
+            artifacts/apple/unireqFFI.xcframework.zip.sha256 \
+            "$AAR_PATH" \
+            --title "unireq ${VERSION}" \
+            --notes "$(cat <<EOF
+          ## unireq ${VERSION}
+
+          Ultra-small, TLS 1.3-only unified synchronous HTTPS client core for iOS (Swift), macOS, Android, and KMP built with Rust + UniFFI.
+
+          ### iOS / macOS (Swift Package Manager)
+          \`\`\`swift
+          .package(url: "https://github.com/ishii-kanade/unireq.git", from: "${VERSION}")
+          \`\`\`
+          - XCFramework slices: \`ios-arm64\`, \`ios-arm64_x86_64-simulator\`, \`macos-arm64_x86_64\`
+          - SHA-256: \`${CHECKSUM}\`
+
+          ### Android / KMP (Gradle)
+          \`\`\`kotlin
+          repositories {
+              google()
+              mavenCentral()
+              maven("https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo")
+          }
+          dependencies {
+              implementation("io.github.ishiikanade:unireq:${VERSION}")
+          }
+          \`\`\`
+          - Bundled Android ABIs: \`arm64-v8a\`, \`armeabi-v7a\`, \`x86_64\`, \`x86\`
+          - Includes transitive \`net.java.dev.jna:jna:5.17.0@aar\` and consumer ProGuard rules.
+          EOF
+          )"
+
+      - name: Verify or publish to crates.io
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo publish (or dry-run if token not set)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            cargo publish
+          else
+            cargo publish --dry-run
+            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipped live crates.io upload."
+          fi
+
+  verify-published:
+    name: Verify Published SwiftPM & Android Maven Packages
+    needs: publish-release
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Verify SwiftPM external consumer installation & runtime
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          CONSUMER_DIR="/tmp/spm-consumer"
+          rm -rf "$CONSUMER_DIR"
+          mkdir -p "$CONSUMER_DIR/Sources"
+
+          cat > "$CONSUMER_DIR/Package.swift" <<EOF
+          // swift-tools-version: 5.9
+          import PackageDescription
+
+          let package = Package(
+              name: "UnireqConsumerCheck",
+              platforms: [.macOS(.v13)],
+              dependencies: [
+                  .package(url: "https://github.com/ishii-kanade/unireq.git", exact: "${VERSION}")
+              ],
+              targets: [
+                  .executableTarget(
+                      name: "UnireqConsumerCheck",
+                      dependencies: [
+                          .product(name: "Unireq", package: "unireq")
+                      ],
+                      path: "Sources"
+                  )
+              ]
+          )
+          EOF
+
+          cat > "$CONSUMER_DIR/Sources/main.swift" <<'EOF'
+          import Foundation
+          import Unireq
+
+          let client = Client()
+          precondition(client.defaultTimeoutMs() == 30_000, "unexpected default timeout")
+
+          do {
+              _ = try client.send(request: HttpRequest(url: "http://example.com", method: .get))
+              fatalError("Expected HttpError.InsecureUrl")
+          } catch HttpError.InsecureUrl(let reason) {
+              print("SwiftPM external consumer check PASSED! Rejected http:// -> \(reason)")
+          }
+          EOF
+
+          cd "$CONSUMER_DIR"
+          swift run
+
+      - name: Verify public Android Maven repository URLs
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          BASE="https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo/io/github/ishiikanade/unireq/${VERSION}"
+          for ext in aar pom module; do
+            URL="${BASE}/unireq-${VERSION}.${ext}"
+            echo "Checking $URL"
+            curl -fsSI "$URL" | head -n 5
+          done
+          echo "Public Android Maven repository check PASSED!"

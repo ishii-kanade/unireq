@@ -6,6 +6,78 @@
 
 ---
 
+## インストール方法
+
+### iOS / macOS（Swift Package Manager）
+
+Xcode の **Add Package Dependencies** にリポジトリ URL を指定するか、`Package.swift` に以下を追加します（`ios-arm64` / `ios-arm64_x86_64-simulator` / `macos-arm64_x86_64` の Universal XCFramework が自動で取得されます）。
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.1.0")
+]
+```
+
+```swift
+import Unireq
+
+let client = Client()
+let response = try await Task.detached {
+    try client.send(
+        request: HttpRequest(
+            url: "https://api.example.com/graphql",
+            method: .post,
+            headers: ["Content-Type": "application/json"],
+            body: Data("{\"query\":\"{ viewer { id } }\"}".utf8)
+        )
+    )
+}.value
+```
+
+### Android / KMP（Gradle Kotlin DSL）
+
+公開 Maven リポジトリ（認証不要）からそのまま導入できます。AAR には 4 ABI（`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`）の `libunireq.so`・UniFFI Kotlin バインディング・JNA `@aar` 依存・R8/ProGuard ルールがすべて同梱されています。
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://raw.githubusercontent.com/ishii-kanade/unireq/maven-repo")
+    }
+}
+
+// app/build.gradle.kts (または KMP の androidMain)
+dependencies {
+    implementation("io.github.ishiikanade:unireq:0.1.0")
+}
+```
+
+```kotlin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.unireq.Client
+import uniffi.unireq.HttpMethod
+import uniffi.unireq.HttpRequest
+
+val client = Client()
+val response = withContext(Dispatchers.IO) {
+    client.send(
+        HttpRequest(
+            url = "https://api.example.com/graphql",
+            method = HttpMethod.POST,
+            headers = mapOf("Content-Type" to "application/json"),
+            body = """{"query":"{ viewer { id } }"}""".encodeToByteArray(),
+        )
+    )
+}
+```
+
+> GitHub Releases（[Releases](https://github.com/ishii-kanade/unireq/releases)）からも `unireqFFI.xcframework.zip` / `unireq-0.1.0.aar` を直接ダウンロードでき、GitHub Packages Maven（`https://maven.pkg.github.com/ishii-kanade/unireq`）にも同時公開されます。
+
+---
+
 ## なぜ作ったか（開発背景）
 
 KMP（Kotlin Multiplatform）やクロスプラットフォームのモバイルプロジェクトでは、HTTP クライアントの実装がプラットフォームごとに別個になってしまいがちです。
@@ -111,17 +183,16 @@ cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
 
 ---
 
-## ライブラリの公開・配布について
+## ライブラリの公開・リリース手順
 
-`unireq` は以下の 3 つのエコシステムへ公開・配布できる構成を想定しています。
+[.github/workflows/release.yml](.github/workflows/release.yml) の `workflow_dispatch` を実行（例: `gh workflow run release.yml -f version=0.1.0`）すると、以下が全自動でビルド・公開・利用者側インストール検証まで完了します。
 
-1. **Rust (`crates.io`)**
-   - `Cargo.toml` に公開用メタデータ（`license`, `repository`, `readme`, `keywords`, `categories`, `exclude`）を設定済みです。
-   - `cargo publish --dry-run` で確認後、`cargo login` → `cargo publish` で公開できます（`unireq` は crates.io で未取得を確認済み）。
-2. **iOS (`Swift Package Manager`)**
-   - `./scripts/build-ios-xcframework.sh` で生成した `unireqFFI.xcframework` を zip 圧縮して GitHub Releases にアップロードし、`swift package compute-checksum unireqFFI.xcframework.zip` で算出したチェックサムをリポジトリ直下の `Package.swift`（`binaryTarget(name: "unireqFFI", url: ..., checksum: ...)` + `Sources/Unireq/unireq.swift`）に記載することで、Xcode の SwiftPM から URL 指定だけで導入できるようになります。
-3. **Android / KMP (`Maven Central` / `GitHub Packages` / `JitPack`)**
-   - `cargo-ndk` でビルドした全 ABI（`arm64-v8a`, `armeabi-v7a`, `x86_64`）の `libunireq.so` と `uniffi-bindgen` 生成 Kotlin コード、および `net.java.dev.jna:jna:5.17.0@aar` 依存をまとめた `com.android.library` モジュールから AAR を生成し、`maven-publish` プラグインで Maven Central や GitHub Packages へ公開します（KMP プロジェクトでは `androidMain` から AAR、`iosMain` から XCFramework / cinterop または Swift 側バインディングを参照できます）。
+1. **iOS / macOS (`Swift Package Manager`)**:
+   - `ios-arm64` + `ios-arm64_x86_64-simulator` + `macos-arm64_x86_64` の Universal `unireqFFI.xcframework.zip` と SHA-256 チェックサムを生成し、ルート `Package.swift` + `Sources/Unireq/unireq.swift` を更新して SemVer タグ（`0.1.0`）および GitHub Release を作成。
+2. **Android / KMP（公開 Maven リポジトリ / GitHub Packages / GitHub Releases）**:
+   - `packages/android/` から 4 ABI 同梱の `unireq-<version>.aar` をビルドし、`maven-repo` ブランチ・GitHub Packages Maven・GitHub Releases へ同時公開。
+3. **Rust (`crates.io`)**:
+   - `Cargo.toml` に公開メタデータを設定済みです。GitHub Secrets に `CARGO_REGISTRY_TOKEN` を設定するか、ローカルで `cargo login` → `cargo publish` を実行すると crates.io にも公開されます。
 
 ## ライセンス
 
