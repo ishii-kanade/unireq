@@ -52,8 +52,13 @@ jobs:
             . -> target
             tools/uniffi-bindgen -> tools/uniffi-bindgen/target
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo binstall --no-confirm cargo-ndk
 
       - name: Configure Android NDK
         run: |
