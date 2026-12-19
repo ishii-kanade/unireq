@@ -42,8 +42,9 @@ android {
 }
 
 dependencies {
-    // JNA Android AAR is required by UniFFI Kotlin bindings to load `libsecure_http.so`
+    // JNA Android AAR is required by UniFFI Kotlin bindings to load `libunireq.so`
     implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation(files("libs/rustls-platform-verifier-0.2.0.jar"))
 
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")

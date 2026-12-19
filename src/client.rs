@@ -396,6 +396,40 @@ impl Client {
         )?))
     }
 
+    /// Creates a new `Client` using the host OS native certificate verifier
+    /// (`SecTrust` on iOS/macOS, `X509TrustManager` on Android) with strict TLS 1.3 enforcement.
+    #[uniffi::constructor]
+    pub fn with_platform_verifier(default_timeout_ms: u64) -> Result<Arc<Self>, HttpError> {
+        let options = ClientOptions {
+            timeout_ms: Some(default_timeout_ms),
+            ..ClientOptions::default()
+        };
+        Self::with_platform_verifier_and_options(options)
+    }
+
+    /// Creates a new `Client` using the host OS native certificate verifier and custom `ClientOptions`.
+    #[uniffi::constructor]
+    pub fn with_platform_verifier_and_options(
+        options: ClientOptions,
+    ) -> Result<Arc<Self>, HttpError> {
+        #[cfg(feature = "platform-verifier")]
+        {
+            Ok(Arc::new(Self::build_full(
+                options,
+                CertVerifierSource::PlatformVerifier,
+                None,
+                None,
+            )?))
+        }
+        #[cfg(not(feature = "platform-verifier"))]
+        {
+            let _ = options;
+            Err(HttpError::TlsError {
+                reason: "unireq was compiled without the 'platform-verifier' feature".to_string(),
+            })
+        }
+    }
+
     /// Creates a new `Client` using `webpki-roots` plus SPKI SHA-256 public key pinning.
     ///
     /// Each pin must be formatted as `"sha256/<base64>"`. Pass multiple pins to include backup pins.

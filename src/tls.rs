@@ -21,13 +21,42 @@ use ureq::unversioned::transport::{
 
 use crate::types::HttpError;
 
+#[cfg(all(feature = "platform-verifier", target_os = "android"))]
+static ANDROID_VERIFIER_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// JNI entrypoint called automatically by `UnireqInitProvider` / `UnireqAndroid.init(context)`
+/// on Android so `rustls-platform-verifier` can invoke Android's native `X509TrustManager`.
+#[cfg(all(feature = "platform-verifier", target_os = "android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_ishiikanade_unireq_UnireqAndroid_nativeInit<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    context: jni::objects::JObject<'local>,
+) -> jni::sys::jboolean {
+    let outcome = unowned_env
+        .with_env(|env| rustls_platform_verifier::android::init_with_env(env, context))
+        .into_outcome();
+    match outcome {
+        jni::Outcome::Ok(()) => {
+            ANDROID_VERIFIER_READY.store(true, std::sync::atomic::Ordering::Release);
+            jni::sys::JNI_TRUE
+        }
+        _ => jni::sys::JNI_FALSE,
+    }
+}
+
 /// Abstraction for TLS certificate verification.
 ///
 /// The default uses Mozilla's bundled roots via `webpki-roots`.
 /// `CustomRootStore` supports Root CA pinning or private/mock CAs.
+/// `PlatformVerifier` delegates verification to the native OS trust store
+/// (iOS/macOS `SecTrust`, Android `X509TrustManager`, Linux system CAs).
 pub(crate) enum CertVerifierSource {
     WebPkiRoots,
     CustomRootStore(RootCertStore),
+    #[cfg(feature = "platform-verifier")]
+    PlatformVerifier,
 }
 
 /// Client certificate chain and private key for mutual TLS (mTLS).
@@ -214,29 +243,67 @@ pub(crate) fn build_tls13_client_config(
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("ring provider supports TLS 1.3");
 
-    let root_store = match verifier {
-        CertVerifierSource::WebPkiRoots => {
-            RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-        }
-        CertVerifierSource::CustomRootStore(store) => store,
-    };
+    let wants_client_auth = match verifier {
+        #[cfg(feature = "platform-verifier")]
+        CertVerifierSource::PlatformVerifier => {
+            #[cfg(target_os = "android")]
+            if !ANDROID_VERIFIER_READY.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(HttpError::TlsError {
+                    reason: "Android platform certificate verifier is not initialized; ensure UnireqInitProvider ran or call UnireqAndroid.init(context) first".to_string(),
+                });
+            }
 
-    let wants_client_auth = if let Some(pins) = spki_pins {
-        let base_verifier =
-            WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
-                .build()
-                .map_err(|e| HttpError::TlsError {
-                    reason: format!("failed to build WebPKI verifier for SPKI pinning: {e}"),
-                })?;
-        let pinned = SpkiPinningVerifier {
-            inner: base_verifier,
-            pins,
-        };
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(pinned))
-    } else {
-        builder.with_root_certificates(root_store)
+            let platform_verifier: Arc<dyn ServerCertVerifier> = Arc::new(
+                rustls_platform_verifier::Verifier::new(provider).map_err(|e| {
+                    HttpError::TlsError {
+                        reason: format!("failed to initialize OS platform certificate verifier: {e}"),
+                    }
+                })?,
+            );
+
+            let final_verifier: Arc<dyn ServerCertVerifier> = if let Some(pins) = spki_pins {
+                Arc::new(SpkiPinningVerifier {
+                    inner: platform_verifier,
+                    pins,
+                })
+            } else {
+                platform_verifier
+            };
+
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(final_verifier)
+        }
+        other => {
+            let root_store = match other {
+                CertVerifierSource::WebPkiRoots => {
+                    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+                }
+                CertVerifierSource::CustomRootStore(store) => store,
+                #[cfg(feature = "platform-verifier")]
+                CertVerifierSource::PlatformVerifier => unreachable!(),
+            };
+
+            if let Some(pins) = spki_pins {
+                let base_verifier =
+                    WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
+                        .build()
+                        .map_err(|e| HttpError::TlsError {
+                            reason: format!(
+                                "failed to build WebPKI verifier for SPKI pinning: {e}"
+                            ),
+                        })?;
+                let pinned = SpkiPinningVerifier {
+                    inner: base_verifier,
+                    pins,
+                };
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(pinned))
+            } else {
+                builder.with_root_certificates(root_store)
+            }
+        }
     };
 
     let config = if let Some(identity) = client_identity {

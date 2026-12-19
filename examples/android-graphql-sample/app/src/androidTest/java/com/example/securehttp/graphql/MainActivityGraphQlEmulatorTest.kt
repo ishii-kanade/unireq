@@ -109,4 +109,23 @@ class MainActivityGraphQlEmulatorTest {
             }
         }
     }
+
+    @Test
+    fun rejectsUntrustedCertWithAndroidPlatformVerifierOnEmulator() {
+        Client.withPlatformVerifier(5_000UL).use { client ->
+            try {
+                client.send(
+                    HttpRequest(
+                        url = MainActivity.DEFAULT_EMULATOR_ENDPOINT,
+                        method = HttpMethod.POST,
+                        headers = mapOf("Content-Type" to "application/json"),
+                        body = """{"query":"{ viewer { handle } }"}""".encodeToByteArray(),
+                    ),
+                )
+                fail("Android platform verifier Client must reject untrusted mock CA certificate")
+            } catch (_: HttpException.TlsException) {
+                // Expected: Android native X509TrustManager rejected the untrusted mock CA.
+            }
+        }
+    }
 }
