@@ -64,4 +64,23 @@ final class UnireqGraphQlSampleTests: XCTestCase {
             XCTFail("Expected HttpError.TlsError, got: \(error)")
         }
     }
+
+    func testRejectsUntrustedCertWithApplePlatformVerifierOnSimulator() throws {
+        let client = try Client.withPlatformVerifier(defaultTimeoutMs: 5_000)
+        do {
+            _ = try client.send(
+                request: HttpRequest(
+                    url: GraphQlRepository.defaultSimulatorEndpoint,
+                    method: .post,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("{\"query\":\"{ viewer { handle } }\"}".utf8)
+                )
+            )
+            XCTFail("Apple SecTrust platform verifier Client must reject untrusted mock CA certificate")
+        } catch HttpError.TlsError {
+            // Expected: native Apple SecTrust rejected the untrusted mock CA.
+        } catch {
+            XCTFail("Expected HttpError.TlsError, got: \(error)")
+        }
+    }
 }

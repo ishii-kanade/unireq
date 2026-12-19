@@ -9,11 +9,15 @@ repository = "https://github.com/ishii-kanade/unireq"
 readme = "README.md"
 keywords = ["https", "tls13", "uniffi", "mobile", "http-client"]
 categories = ["network-programming", "web-programming::http-client"]
-exclude = ["examples/**", "tools/**", "scripts/**", "packages/**", "Sources/**", "Package.swift", ".github/**", ".spi.yml", "README.ja.md", "CONTRIBUTING.md", "AGENTS.md"]
+exclude = ["examples/**", "tools/**", "scripts/**", "packages/**", "Sources/**", "Package.swift", ".github/**", ".spi.yml", ".cargo/**", "README.ja.md", "CONTRIBUTING.md", "AGENTS.md"]
 
 [lib]
 name = "unireq"
 crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["platform-verifier"]
+platform-verifier = ["dep:rustls-platform-verifier", "dep:jni"]
 
 [dependencies]
 uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
@@ -23,6 +27,10 @@ rustls-webpki = { version = "0.103", default-features = false }
 ring = "0.17"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 webpki-roots = { version = "1.0.12", default-features = false }
+rustls-platform-verifier = { version = "0.7.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22.4", default-features = false, optional = true }
 
 [profile.release]
 opt-level = "z"

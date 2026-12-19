@@ -16,5 +16,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <provider
+            android:name="io.github.ishiikanade.unireq.UnireqInitProvider"
+            android:authorities="${applicationId}.unireq.initprovider"
+            android:exported="false" />
     </application>
 </manifest>

@@ -12,6 +12,8 @@ permissions:
   contents: write
   packages: write
   pull-requests: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-apple:
@@ -155,6 +157,9 @@ jobs:
             -o packages/android/unireq/src/main/jniLibs \
             build --release
           ls -lh packages/android/unireq/src/main/jniLibs/*/libunireq.so
+          python3 scripts/check-elf-16kb.py \
+            packages/android/unireq/src/main/jniLibs/arm64-v8a/libunireq.so \
+            packages/android/unireq/src/main/jniLibs/x86_64/libunireq.so
 
       - name: Generate Kotlin UniFFI bindings
         run: |
@@ -289,6 +294,7 @@ jobs:
                       path: "Sources/Unireq",
                       linkerSettings: [
                           .linkedFramework("Security"),
+                          .linkedFramework("CoreFoundation"),
                       ]
                   ),
                   .binaryTarget(
@@ -369,6 +375,13 @@ jobs:
           - Includes transitive \`net.java.dev.jna:jna:5.17.0@aar\` and consumer ProGuard rules.
           EOF
           )"
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/apple/unireqFFI.xcframework.zip
+            artifacts/android/unireq-${{ inputs.version }}.aar
 
       - name: Verify or publish to crates.io
         uses: dtolnay/rust-toolchain@stable
@@ -451,7 +464,9 @@ jobs:
           codesign -vv --strict "$BIN_PATH"
           "$BIN_PATH"
 
-      - name: Verify public Android Maven repository & AAR contents
+      - name: Verify public Android Maven repository, AAR contents & SLSA attestation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION="${{ inputs.version }}"
@@ -487,4 +502,6 @@ jobs:
             "proguard.txt"; do
             echo "$AAR_LISTING" | grep -q "$expected"
           done
-          echo "Public Android Maven repository & AAR contents check PASSED!"
+
+          gh attestation verify "$AAR_FILE" --repo "${{ github.repository }}"
+          echo "Public Android Maven repository, AAR contents & SLSA provenance check PASSED!"

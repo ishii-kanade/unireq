@@ -25,6 +25,7 @@ targets:
       - framework: Frameworks/unireqFFI.xcframework
         embed: false
       - sdk: Security.framework
+      - sdk: CoreFoundation.framework
     info:
       path: UnireqGraphQlSample/Info.plist
       properties:

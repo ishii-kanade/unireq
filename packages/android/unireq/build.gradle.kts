@@ -2,6 +2,7 @@ plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
     `maven-publish`
+    signing
 }
 
 val libVersion = providers.gradleProperty("unireqVersion").getOrElse("0.1.0")
@@ -37,6 +38,7 @@ android {
 
 dependencies {
     api("net.java.dev.jna:jna:5.17.0@aar")
+    implementation(files("libs/rustls-platform-verifier-0.2.0.jar"))
 }
 
 afterEvaluate {
@@ -56,6 +58,13 @@ afterEvaluate {
                         license {
                             name.set("MIT OR Apache-2.0")
                             url.set("https://github.com/ishii-kanade/unireq")
+                        }
+                    }
+                    developers {
+                        developer {
+                            id.set("ishii-kanade")
+                            name.set("Kanade Ishii")
+                            url.set("https://github.com/ishii-kanade")
                         }
                     }
                     scm {
@@ -79,6 +88,15 @@ afterEvaluate {
                     password = System.getenv("GITHUB_TOKEN") ?: ""
                 }
             }
+        }
+    }
+
+    val signingKey = System.getenv("SIGNING_KEY")
+    val signingPassword = System.getenv("SIGNING_PASSWORD")
+    if (!signingKey.isNullOrBlank() && !signingPassword.isNullOrBlank()) {
+        signing {
+            useInMemoryPgpKeys(signingKey, signingPassword)
+            sign(publishing.publications["release"])
         }
     }
 }

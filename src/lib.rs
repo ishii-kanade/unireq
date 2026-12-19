@@ -1376,4 +1376,47 @@ rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN99MZRKxtO0ZGt\n\
         let _ = std::fs::remove_dir_all(&temp_dir);
         server_handle.join().expect("server thread panicked");
     }
+
+    #[cfg(feature = "platform-verifier")]
+    #[test]
+    fn platform_verifier_client_builds_and_rejects_untrusted_local_ca() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg).expect("conn");
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut leftover = Vec::new();
+            let _ = read_http_request(&mut tls, &mut leftover);
+        });
+
+        let client = Client::with_platform_verifier(5_000)
+            .expect("OS platform verifier client should initialize on host");
+        let err = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("OS platform verifier must reject untrusted test CA");
+
+        assert!(
+            matches!(err, HttpError::TlsError { .. }),
+            "expected HttpError::TlsError from platform verifier, got {err:?}"
+        );
+        server_handle.join().expect("server thread panicked");
+    }
+
+    #[cfg(not(feature = "platform-verifier"))]
+    #[test]
+    fn platform_verifier_returns_tls_error_when_feature_disabled() {
+        assert!(matches!(
+            Client::with_platform_verifier(5_000),
+            Err(HttpError::TlsError { .. })
+        ));
+    }
 }
