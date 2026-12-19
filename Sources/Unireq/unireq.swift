@@ -482,7 +482,13 @@ fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
 
 
 // Public interface members begin here.
-
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -503,6 +509,22 @@ fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -512,6 +534,30 @@ fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     }
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterBool : FfiConverter {
+    typealias FfiType = Int8
+    typealias SwiftType = Bool
+
+    public static func lift(_ value: Int8) throws -> Bool {
+        return value != 0
+    }
+
+    public static func lower(_ value: Bool) -> Int8 {
+        return value ? 1 : 0
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Bool, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
     }
 }
@@ -584,6 +630,172 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * Cooperative cancellation token for synchronous in-flight HTTPS requests.
+ *
+ * Designed to bridge Swift `withTaskCancellationHandler` and Kotlin
+ * `suspendCancellableCoroutine` / `invokeOnCancellation` without introducing
+ * an async runtime (`tokio`). Calling `cancel()` immediately shuts down any
+ * underlying active TCP socket so the blocked worker thread exits promptly.
+ */
+public protocol CancellationTokenProtocol: AnyObject, Sendable {
+    
+    /**
+     * Signals cancellation and shuts down any active socket bound to this token.
+     */
+    func cancel() 
+    
+    /**
+     * Returns `true` if `cancel()` has been called on this token.
+     */
+    func isCancelled()  -> Bool
+    
+}
+/**
+ * Cooperative cancellation token for synchronous in-flight HTTPS requests.
+ *
+ * Designed to bridge Swift `withTaskCancellationHandler` and Kotlin
+ * `suspendCancellableCoroutine` / `invokeOnCancellation` without introducing
+ * an async runtime (`tokio`). Calling `cancel()` immediately shuts down any
+ * underlying active TCP socket so the blocked worker thread exits promptly.
+ */
+open class CancellationToken: CancellationTokenProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_unireq_fn_clone_cancellationtoken(self.handle, $0) }
+    }
+    /**
+     * Creates a new uncancelled `CancellationToken`.
+     */
+public convenience init() {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_cancellationtoken_new(uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_unireq_fn_free_cancellationtoken(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Signals cancellation and shuts down any active socket bound to this token.
+     */
+open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_unireq_fn_method_cancellationtoken_cancel(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Returns `true` if `cancel()` has been called on this token.
+     */
+open func isCancelled() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_unireq_fn_method_cancellationtoken_is_cancelled(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCancellationToken: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = CancellationToken
+
+    public static func lift(_ handle: UInt64) throws -> CancellationToken {
+        return CancellationToken(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: CancellationToken) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CancellationToken {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: CancellationToken, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCancellationToken_lift(_ handle: UInt64) throws -> CancellationToken {
+    return try FfiConverterTypeCancellationToken.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCancellationToken_lower(_ value: CancellationToken) -> UInt64 {
+    return FfiConverterTypeCancellationToken.lower(value)
+}
+
+
+
+
+
+
+/**
  * Synchronous, connection-pooled HTTPS client enforcing TLS 1.3.
  *
  * Designed to be called from background threads/dispatchers on mobile platforms
@@ -597,9 +809,26 @@ public protocol ClientProtocol: AnyObject, Sendable {
     func defaultTimeoutMs()  -> UInt64
     
     /**
+     * Streams an HTTPS response body directly to `destination_path` in fixed 64 KiB chunks
+     * without buffering the entire payload in memory across FFI.
+     */
+    func downloadToFile(request: HttpRequest, destinationPath: String, progress: TransferProgress?) throws  -> DownloadResult
+    
+    /**
      * Executes an HTTPS request synchronously over TLS 1.3 and returns the raw response.
      */
     func send(request: HttpRequest) throws  -> HttpResponse
+    
+    /**
+     * Executes an HTTPS request synchronously over TLS 1.3 with cooperative cancellation.
+     */
+    func sendCancellable(request: HttpRequest, token: CancellationToken) throws  -> HttpResponse
+    
+    /**
+     * Streams `source_path` directly as the HTTPS request body in fixed 64 KiB chunks
+     * without buffering the file into a `Vec<u8>` across FFI.
+     */
+    func uploadFromFile(request: HttpRequest, sourcePath: String, progress: TransferProgress?) throws  -> HttpResponse
     
 }
 /**
@@ -671,6 +900,36 @@ public convenience init() {
 
     
     /**
+     * Creates a new `Client` configured for mutual TLS (mTLS) with a PEM client certificate chain
+     * and private key, optionally pinning a custom server Root CA PEM.
+     */
+public static func withClientIdentity(certChainPem: Data, privateKeyPem: Data, rootCaPem: Data?, defaultTimeoutMs: UInt64)throws  -> Client  {
+    return try  FfiConverterTypeClient_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_client_identity(
+        FfiConverterData.lower(certChainPem),
+        FfiConverterData.lower(privateKeyPem),
+        FfiConverterOptionData.lower(rootCaPem),
+        FfiConverterUInt64.lower(defaultTimeoutMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Creates a new `Client` using custom PEM Root CA(s) plus SPKI SHA-256 public key pinning.
+     */
+public static func withCustomRootAndSpkiPins(rootCaPem: Data, spkiSha256Pins: [String], defaultTimeoutMs: UInt64)throws  -> Client  {
+    return try  FfiConverterTypeClient_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_custom_root_and_spki_pins(
+        FfiConverterData.lower(rootCaPem),
+        FfiConverterSequenceString.lower(spkiSha256Pins),
+        FfiConverterUInt64.lower(defaultTimeoutMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Creates a new `Client` trusting only the provided PEM-encoded Root CA certificate(s).
      *
      * Keeps strict TLS 1.3 enforcement and full X.509 certificate chain / SAN verification,
@@ -681,6 +940,71 @@ public static func withCustomRootPem(rootCaPem: Data, defaultTimeoutMs: UInt64)t
         uniffiCallStatus in
     uniffi_unireq_fn_constructor_client_with_custom_root_pem(
         FfiConverterData.lower(rootCaPem),
+        FfiConverterUInt64.lower(defaultTimeoutMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Creates a new `Client` with custom PEM Root CA certificate(s) and `ClientOptions`.
+     */
+public static func withCustomRootPemAndOptions(rootCaPem: Data, options: ClientOptions)throws  -> Client  {
+    return try  FfiConverterTypeClient_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_custom_root_pem_and_options(
+        FfiConverterData.lower(rootCaPem),
+        FfiConverterTypeClientOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Creates a new `Client` with custom `ClientOptions` and `webpki-roots`.
+     */
+public static func withOptions(options: ClientOptions) -> Client  {
+    return try!  FfiConverterTypeClient_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_options(
+        FfiConverterTypeClientOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Creates a new `Client` using the host OS native certificate verifier
+     * (`SecTrust` on iOS/macOS, `X509TrustManager` on Android) with strict TLS 1.3 enforcement.
+     */
+public static func withPlatformVerifier(defaultTimeoutMs: UInt64)throws  -> Client  {
+    return try  FfiConverterTypeClient_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_platform_verifier(
+        FfiConverterUInt64.lower(defaultTimeoutMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Creates a new `Client` using the host OS native certificate verifier and custom `ClientOptions`.
+     */
+public static func withPlatformVerifierAndOptions(options: ClientOptions)throws  -> Client  {
+    return try  FfiConverterTypeClient_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_platform_verifier_and_options(
+        FfiConverterTypeClientOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Creates a new `Client` using `webpki-roots` plus SPKI SHA-256 public key pinning.
+     *
+     * Each pin must be formatted as `"sha256/<base64>"`. Pass multiple pins to include backup pins.
+     */
+public static func withSpkiPins(spkiSha256Pins: [String], defaultTimeoutMs: UInt64)throws  -> Client  {
+    return try  FfiConverterTypeClient_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_constructor_client_with_spki_pins(
+        FfiConverterSequenceString.lower(spkiSha256Pins),
         FfiConverterUInt64.lower(defaultTimeoutMs),uniffiCallStatus
     )
 })
@@ -713,6 +1037,22 @@ open func defaultTimeoutMs() -> UInt64  {
 }
     
     /**
+     * Streams an HTTPS response body directly to `destination_path` in fixed 64 KiB chunks
+     * without buffering the entire payload in memory across FFI.
+     */
+open func downloadToFile(request: HttpRequest, destinationPath: String, progress: TransferProgress?)throws  -> DownloadResult  {
+    return try  FfiConverterTypeDownloadResult_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_method_client_download_to_file(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeHttpRequest_lower(request),
+        FfiConverterString.lower(destinationPath),
+        FfiConverterOptionCallbackInterfaceTransferProgress.lower(progress),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Executes an HTTPS request synchronously over TLS 1.3 and returns the raw response.
      */
 open func send(request: HttpRequest)throws  -> HttpResponse  {
@@ -721,6 +1061,36 @@ open func send(request: HttpRequest)throws  -> HttpResponse  {
     uniffi_unireq_fn_method_client_send(
             self.uniffiCloneHandle(),
         FfiConverterTypeHttpRequest_lower(request),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Executes an HTTPS request synchronously over TLS 1.3 with cooperative cancellation.
+     */
+open func sendCancellable(request: HttpRequest, token: CancellationToken)throws  -> HttpResponse  {
+    return try  FfiConverterTypeHttpResponse_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_method_client_send_cancellable(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeHttpRequest_lower(request),
+        FfiConverterTypeCancellationToken_lower(token),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Streams `source_path` directly as the HTTPS request body in fixed 64 KiB chunks
+     * without buffering the file into a `Vec<u8>` across FFI.
+     */
+open func uploadFromFile(request: HttpRequest, sourcePath: String, progress: TransferProgress?)throws  -> HttpResponse  {
+    return try  FfiConverterTypeHttpResponse_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_method_client_upload_from_file(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeHttpRequest_lower(request),
+        FfiConverterString.lower(sourcePath),
+        FfiConverterOptionCallbackInterfaceTransferProgress.lower(progress),uniffiCallStatus
     )
 })
 }
@@ -771,6 +1141,240 @@ public func FfiConverterTypeClient_lift(_ handle: UInt64) throws -> Client {
 }
 
 
+
+
+/**
+ * Configurable client options exposed across UniFFI.
+ *
+ * Every field defaults to `None` (using secure library defaults) so callers only
+ * need to pass the values they want to customize.
+ */
+public struct ClientOptions: Equatable, Hashable {
+    /**
+     * Total per-request timeout budget in milliseconds (defaults to 30,000 ms).
+     */
+    public var timeoutMs: UInt64?
+    /**
+     * TCP/TLS connect timeout in milliseconds.
+     */
+    public var connectTimeoutMs: UInt64?
+    /**
+     * Per-read socket timeout in milliseconds.
+     */
+    public var readTimeoutMs: UInt64?
+    /**
+     * Maximum number of HTTPS redirects to follow (defaults to 10; `0` disables redirects).
+     */
+    public var maxRedirects: UInt32?
+    /**
+     * Maximum response body size in bytes (defaults to 64 MiB).
+     */
+    public var maxResponseBodyBytes: UInt64?
+    /**
+     * Optional default `User-Agent` header value.
+     */
+    public var userAgent: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Total per-request timeout budget in milliseconds (defaults to 30,000 ms).
+         */timeoutMs: UInt64? = nil, 
+        /**
+         * TCP/TLS connect timeout in milliseconds.
+         */connectTimeoutMs: UInt64? = nil, 
+        /**
+         * Per-read socket timeout in milliseconds.
+         */readTimeoutMs: UInt64? = nil, 
+        /**
+         * Maximum number of HTTPS redirects to follow (defaults to 10; `0` disables redirects).
+         */maxRedirects: UInt32? = nil, 
+        /**
+         * Maximum response body size in bytes (defaults to 64 MiB).
+         */maxResponseBodyBytes: UInt64? = nil, 
+        /**
+         * Optional default `User-Agent` header value.
+         */userAgent: String? = nil) {
+        self.timeoutMs = timeoutMs
+        self.connectTimeoutMs = connectTimeoutMs
+        self.readTimeoutMs = readTimeoutMs
+        self.maxRedirects = maxRedirects
+        self.maxResponseBodyBytes = maxResponseBodyBytes
+        self.userAgent = userAgent
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ClientOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClientOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClientOptions {
+        return
+            try ClientOptions(
+                timeoutMs: FfiConverterOptionUInt64.read(from: &buf), 
+                connectTimeoutMs: FfiConverterOptionUInt64.read(from: &buf), 
+                readTimeoutMs: FfiConverterOptionUInt64.read(from: &buf), 
+                maxRedirects: FfiConverterOptionUInt32.read(from: &buf), 
+                maxResponseBodyBytes: FfiConverterOptionUInt64.read(from: &buf), 
+                userAgent: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ClientOptions, into buf: inout [UInt8]) {
+        FfiConverterOptionUInt64.write(value.timeoutMs, into: &buf)
+        FfiConverterOptionUInt64.write(value.connectTimeoutMs, into: &buf)
+        FfiConverterOptionUInt64.write(value.readTimeoutMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.maxRedirects, into: &buf)
+        FfiConverterOptionUInt64.write(value.maxResponseBodyBytes, into: &buf)
+        FfiConverterOptionString.write(value.userAgent, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClientOptions_lift(_ buf: RustBuffer) throws -> ClientOptions {
+    return try FfiConverterTypeClientOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClientOptions_lower(_ value: ClientOptions) -> RustBuffer {
+    return FfiConverterTypeClientOptions.lower(value)
+}
+
+
+/**
+ * Result returned by `Client::download_to_file`.
+ */
+public struct DownloadResult: Equatable, Hashable {
+    public var status: UInt16
+    public var headers: [String: String]
+    public var headerEntries: [HttpHeader]
+    public var bytesWritten: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: UInt16, headers: [String: String], headerEntries: [HttpHeader], bytesWritten: UInt64) {
+        self.status = status
+        self.headers = headers
+        self.headerEntries = headerEntries
+        self.bytesWritten = bytesWritten
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DownloadResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDownloadResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadResult {
+        return
+            try DownloadResult(
+                status: FfiConverterUInt16.read(from: &buf), 
+                headers: FfiConverterDictionaryStringString.read(from: &buf), 
+                headerEntries: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
+                bytesWritten: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DownloadResult, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.status, into: &buf)
+        FfiConverterDictionaryStringString.write(value.headers, into: &buf)
+        FfiConverterSequenceTypeHttpHeader.write(value.headerEntries, into: &buf)
+        FfiConverterUInt64.write(value.bytesWritten, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDownloadResult_lift(_ buf: RustBuffer) throws -> DownloadResult {
+    return try FfiConverterTypeDownloadResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDownloadResult_lower(_ value: DownloadResult) -> RustBuffer {
+    return FfiConverterTypeDownloadResult.lower(value)
+}
+
+
+/**
+ * Raw HTTP header key/value pair preserving duplicates (such as multiple `Set-Cookie` headers).
+ */
+public struct HttpHeader: Equatable, Hashable {
+    public var name: String
+    public var value: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension HttpHeader: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHttpHeader: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HttpHeader {
+        return
+            try HttpHeader(
+                name: FfiConverterString.read(from: &buf), 
+                value: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: HttpHeader, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.value, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHttpHeader_lift(_ buf: RustBuffer) throws -> HttpHeader {
+    return try FfiConverterTypeHttpHeader.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHttpHeader_lower(_ value: HttpHeader) -> RustBuffer {
+    return FfiConverterTypeHttpHeader.lower(value)
+}
 
 
 /**
@@ -850,14 +1454,28 @@ public func FfiConverterTypeHttpRequest_lift(_ buf: RustBuffer) throws -> HttpRe
  */
 public struct HttpResponse: Equatable, Hashable {
     public var status: UInt16
+    /**
+     * Lowercase header map for convenient O(1) lookup (duplicate names joined with `", "`).
+     */
     public var headers: [String: String]
+    /**
+     * Raw response header entries in wire order, preserving repeated headers like `Set-Cookie`.
+     */
+    public var headerEntries: [HttpHeader]
     public var body: Data
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(status: UInt16, headers: [String: String], body: Data) {
+    public init(status: UInt16, 
+        /**
+         * Lowercase header map for convenient O(1) lookup (duplicate names joined with `", "`).
+         */headers: [String: String], 
+        /**
+         * Raw response header entries in wire order, preserving repeated headers like `Set-Cookie`.
+         */headerEntries: [HttpHeader], body: Data) {
         self.status = status
         self.headers = headers
+        self.headerEntries = headerEntries
         self.body = body
     }
 
@@ -879,6 +1497,7 @@ public struct FfiConverterTypeHttpResponse: FfiConverterRustBuffer {
             try HttpResponse(
                 status: FfiConverterUInt16.read(from: &buf), 
                 headers: FfiConverterDictionaryStringString.read(from: &buf), 
+                headerEntries: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
                 body: FfiConverterData.read(from: &buf)
         )
     }
@@ -886,6 +1505,7 @@ public struct FfiConverterTypeHttpResponse: FfiConverterRustBuffer {
     public static func write(_ value: HttpResponse, into buf: inout [UInt8]) {
         FfiConverterUInt16.write(value.status, into: &buf)
         FfiConverterDictionaryStringString.write(value.headers, into: &buf)
+        FfiConverterSequenceTypeHttpHeader.write(value.headerEntries, into: &buf)
         FfiConverterData.write(value.body, into: &buf)
     }
 }
@@ -936,14 +1556,24 @@ enum HttpError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     case Timeout(reason: String
     )
     /**
-     * TLS 1.3 handshake or certificate verification failure.
+     * TLS 1.3 handshake, SPKI pin, mTLS identity, or certificate verification failure.
      */
     case TlsError(reason: String
     )
     /**
-     * Transport, DNS, or HTTP protocol failure.
+     * Transport, DNS, filesystem, or HTTP protocol failure.
      */
     case NetworkError(reason: String
+    )
+    /**
+     * Response body exceeded the configured `max_response_body_bytes` limit.
+     */
+    case ResponseTooLarge(limitBytes: UInt64, reason: String
+    )
+    /**
+     * Request was cancelled cooperatively via `CancellationToken`.
+     */
+    case Cancelled(reason: String
     )
 
     
@@ -992,6 +1622,13 @@ public struct FfiConverterTypeHttpError: FfiConverterRustBuffer {
         case 6: return .NetworkError(
             reason: try FfiConverterString.read(from: &buf)
             )
+        case 7: return .ResponseTooLarge(
+            limitBytes: try FfiConverterUInt64.read(from: &buf), 
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 8: return .Cancelled(
+            reason: try FfiConverterString.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -1033,6 +1670,17 @@ public struct FfiConverterTypeHttpError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
             FfiConverterString.write(reason, into: &buf)
             
+        
+        case let .ResponseTooLarge(limitBytes,reason):
+            writeInt(&buf, Int32(7))
+            FfiConverterUInt64.write(limitBytes, into: &buf)
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .Cancelled(reason):
+            writeInt(&buf, Int32(8))
+            FfiConverterString.write(reason, into: &buf)
+            
         }
     }
 }
@@ -1064,6 +1712,8 @@ public enum HttpMethod: Equatable, Hashable {
     case put
     case delete
     case patch
+    case head
+    case options
 
 
 
@@ -1095,6 +1745,10 @@ public struct FfiConverterTypeHttpMethod: FfiConverterRustBuffer {
         
         case 5: return .patch
         
+        case 6: return .head
+        
+        case 7: return .options
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -1122,6 +1776,14 @@ public struct FfiConverterTypeHttpMethod: FfiConverterRustBuffer {
         case .patch:
             writeInt(&buf, Int32(5))
         
+        
+        case .head:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .options:
+            writeInt(&buf, Int32(7))
+        
         }
     }
 }
@@ -1141,6 +1803,172 @@ public func FfiConverterTypeHttpMethod_lift(_ buf: RustBuffer) throws -> HttpMet
     return FfiConverterTypeHttpMethod.lower(value)
 }
 
+
+
+
+
+/**
+ * Progress callback invoked incrementally during file-backed streaming transfers.
+ */
+public protocol TransferProgress: AnyObject, Sendable {
+    
+    func onProgress(bytesTransferred: UInt64, totalBytes: UInt64?) 
+    
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceTransferProgress {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceTransferProgress = UniffiVTableCallbackInterfaceTransferProgress(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterCallbackInterfaceTransferProgress.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface TransferProgress: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterCallbackInterfaceTransferProgress.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface TransferProgress: handle missing in uniffiClone")
+            }
+        },
+        onProgress: { (
+            uniffiHandle: UInt64,
+            bytesTransferred: UInt64,
+            totalBytes: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let totalBytes = totalBytes
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceTransferProgress.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onProgress(
+                     bytesTransferred: try FfiConverterUInt64.lift(bytesTransferred),
+                     totalBytes: try FfiConverterOptionUInt64.lift(totalBytes)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceTransferProgress> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceTransferProgress>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitTransferProgress() {
+    uniffi_unireq_fn_init_callback_vtable_transferprogress(UniffiCallbackInterfaceTransferProgress.vtablePtr)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceTransferProgress {
+    fileprivate static let handleMap = UniffiHandleMap<TransferProgress>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceTransferProgress : FfiConverter {
+    typealias SwiftType = TransferProgress
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterCallbackInterfaceTransferProgress_lift(_ handle: UInt64) throws -> TransferProgress {
+    return try FfiConverterCallbackInterfaceTransferProgress.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterCallbackInterfaceTransferProgress_lower(_ v: TransferProgress) -> UInt64 {
+    return FfiConverterCallbackInterfaceTransferProgress.lower(v)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1169,6 +1997,30 @@ fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
     typealias SwiftType = Data?
 
@@ -1187,6 +2039,80 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
         case 1: return try FfiConverterData.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionCallbackInterfaceTransferProgress: FfiConverterRustBuffer {
+    typealias SwiftType = TransferProgress?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterCallbackInterfaceTransferProgress.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterCallbackInterfaceTransferProgress.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeHttpHeader: FfiConverterRustBuffer {
+    typealias SwiftType = [HttpHeader]
+
+    public static func write(_ value: [HttpHeader], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeHttpHeader.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [HttpHeader] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [HttpHeader]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeHttpHeader.read(from: &buf))
+        }
+        return seq
     }
 }
 
@@ -1231,22 +2157,65 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_unireq_checksum_method_cancellationtoken_cancel() != 24431) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_method_cancellationtoken_is_cancelled() != 57254) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_unireq_checksum_method_client_default_timeout_ms() != 64228) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_method_client_download_to_file() != 28418) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_unireq_checksum_method_client_send() != 34204) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_unireq_checksum_method_client_send_cancellable() != 2933) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_method_client_upload_from_file() != 43293) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_cancellationtoken_new() != 3651) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_unireq_checksum_constructor_client_new() != 9092) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_client_with_client_identity() != 32647) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_client_with_custom_root_and_spki_pins() != 16788) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_unireq_checksum_constructor_client_with_custom_root_pem() != 32302) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_unireq_checksum_constructor_client_with_custom_root_pem_and_options() != 12143) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_client_with_options() != 40721) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_client_with_platform_verifier() != 43246) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_client_with_platform_verifier_and_options() != 37278) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_constructor_client_with_spki_pins() != 41260) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_unireq_checksum_constructor_client_with_timeout() != 25000) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_unireq_checksum_method_transferprogress_on_progress() != 58261) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
+    uniffiCallbackInitTransferProgress()
     return InitializationResult.ok
 }()
 
