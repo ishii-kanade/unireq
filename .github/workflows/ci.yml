@@ -62,12 +62,17 @@ jobs:
 
       - name: Configure Android NDK
         run: |
-          NDK_PATH="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            NDK_PATH="$ANDROID_NDK_ROOT"
+          else
+            NDK_PATH="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
           if [ -z "$NDK_PATH" ]; then
             yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
             NDK_PATH="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
           fi
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
           echo "Using Android NDK: $NDK_PATH"
 
       - name: Cross-compile secure_http for Android (x86_64 + arm64-v8a)
@@ -79,8 +84,9 @@ jobs:
 
       - name: Generate Kotlin UniFFI bindings
         run: |
+          cargo build --lib
           cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
-            --library examples/android-graphql-sample/app/src/main/jniLibs/x86_64/libsecure_http.so \
+            --library target/debug/libsecure_http.so \
             --language kotlin \
             --out-dir examples/android-graphql-sample/app/src/main/java \
             --no-format

@@ -50,8 +50,10 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release
 
 # Generate Kotlin bindings locally via standalone tool crate
+# (use an unstripped debug cdylib since [profile.release] enables strip = true)
+cargo build --lib
 cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
-  --library target/release/libsecure_http.dylib \
+  --library target/debug/libsecure_http.dylib \
   --language kotlin \
   --out-dir examples/android-graphql-sample/app/src/main/java \
   --no-format
