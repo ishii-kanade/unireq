@@ -9,7 +9,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
-import uniffi.secure_http.Client
+import uniffi.unireq.Client
 import java.io.FileNotFoundException
 
 class MainActivity : AppCompatActivity() {
@@ -35,7 +35,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titleView = TextView(this).apply {
-            text = "secure_http GraphQL Demo"
+            text = "unireq GraphQL Demo"
             textSize = 22f
             setTypeface(typeface, Typeface.BOLD)
         }

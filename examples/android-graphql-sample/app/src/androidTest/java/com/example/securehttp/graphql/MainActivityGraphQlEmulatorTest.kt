@@ -14,10 +14,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
-import uniffi.secure_http.Client
-import uniffi.secure_http.HttpException
-import uniffi.secure_http.HttpMethod
-import uniffi.secure_http.HttpRequest
+import uniffi.unireq.Client
+import uniffi.unireq.HttpException
+import uniffi.unireq.HttpMethod
+import uniffi.unireq.HttpRequest
 
 @RunWith(AndroidJUnit4::class)
 class MainActivityGraphQlEmulatorTest {
@@ -63,7 +63,7 @@ class MainActivityGraphQlEmulatorTest {
                     matches(
                         allOf(
                             isDisplayed(),
-                            withText(containsString("secure_http")),
+                            withText(containsString("unireq")),
                             withText(containsString("graphql-mobile-gateway")),
                         ),
                     ),

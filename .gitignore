@@ -9,3 +9,7 @@ examples/android-graphql-sample/local.properties
 examples/android-graphql-sample/app/src/main/jniLibs/
 examples/android-graphql-sample/app/src/main/java/uniffi/
 examples/android-graphql-sample/app/src/main/assets/mock_root_ca.pem
+examples/ios-graphql-sample/*.xcodeproj
+examples/ios-graphql-sample/Generated/
+examples/ios-graphql-sample/Frameworks/
+examples/ios-graphql-sample/Resources/mock_root_ca.pem

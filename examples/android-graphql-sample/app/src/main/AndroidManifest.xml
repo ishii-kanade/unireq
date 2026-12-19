@@ -5,7 +5,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="secure_http GraphQL Demo"
+        android:label="unireq GraphQL Demo"
         android:theme="@style/Theme.AppCompat.Light.NoActionBar"
         android:usesCleartextTraffic="false">
         <activity

@@ -3,14 +3,14 @@ package com.example.securehttp.graphql
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import uniffi.secure_http.Client
-import uniffi.secure_http.HttpMethod
-import uniffi.secure_http.HttpRequest
+import uniffi.unireq.Client
+import uniffi.unireq.HttpMethod
+import uniffi.unireq.HttpRequest
 
 /**
- * Demonstrates the `secure_http` design split:
+ * Demonstrates the `unireq` design split:
  * - Kotlin owns async scheduling (`Dispatchers.IO`) and GraphQL JSON serialization/parsing.
- * - Rust (`secure_http`) owns strict HTTPS + TLS 1.3 transport of raw `ByteArray` payloads.
+ * - Rust (`unireq`) owns strict HTTPS + TLS 1.3 transport of raw `ByteArray` payloads.
  */
 class GraphQlRepository(
     private val client: Client,

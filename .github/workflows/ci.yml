@@ -31,7 +31,7 @@ jobs:
       - name: Release build & inspect size
         run: |
           cargo build --release
-          ls -lh target/release/libsecure_http.*
+          ls -lh target/release/libunireq.*
 
   android-emulator-e2e:
     name: Android Emulator TLS 1.3 GraphQL E2E
@@ -75,18 +75,18 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
           echo "Using Android NDK: $NDK_PATH"
 
-      - name: Cross-compile secure_http for Android (x86_64 + arm64-v8a)
+      - name: Cross-compile unireq for Android (x86_64 + arm64-v8a)
         run: |
           cargo ndk --platform 26 -t x86_64 -t arm64-v8a \
             -o examples/android-graphql-sample/app/src/main/jniLibs \
             build --release
-          ls -lh examples/android-graphql-sample/app/src/main/jniLibs/*/libsecure_http.so
+          ls -lh examples/android-graphql-sample/app/src/main/jniLibs/*/libunireq.so
 
       - name: Generate Kotlin UniFFI bindings
         run: |
           cargo build --lib
           cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
-            --library target/debug/libsecure_http.so \
+            --library target/debug/libunireq.so \
             --language kotlin \
             --out-dir examples/android-graphql-sample/app/src/main/java \
             --no-format
@@ -123,3 +123,37 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: ./examples/mock-graphql-server/run_emulator_e2e.sh /tmp/mock-certs
+
+  ios-simulator-e2e:
+    name: iOS Simulator TLS 1.3 GraphQL E2E
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> tools/uniffi-bindgen/target
+
+      - name: Build iOS XCFramework and Swift UniFFI bindings
+        run: ./scripts/build-ios-xcframework.sh
+
+      - name: Generate ephemeral TLS 1.3 certificates for mock GraphQL server
+        run: ./examples/mock-graphql-server/gen_certs.sh /tmp/mock-certs
+
+      - name: Install XcodeGen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec examples/ios-graphql-sample/project.yml
+
+      - name: Run iOS Simulator GraphQL E2E tests (XCTest + XCUITest)
+        run: ./examples/ios-graphql-sample/run_simulator_e2e.sh /tmp/mock-certs

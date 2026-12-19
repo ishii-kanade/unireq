@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MOCK_PROJECTS = [
     {
         "id": "proj-1",
-        "name": "secure_http",
+        "name": "unireq",
         "stars": 128,
         "secureByDefault": True,
     },
@@ -91,6 +91,11 @@ class GraphQlHandler(BaseHTTPRequestHandler):
 
         tls_version = self.connection.version() or "TLSv1.3"
         client_platform = self.headers.get("X-Client-Platform", "unknown")
+        async_runtime = (
+            f"Swift Task.detached ({client_platform})"
+            if client_platform.startswith("ios")
+            else f"Kotlin Dispatchers.IO ({client_platform})"
+        )
 
         self._send_json(
             200,
@@ -103,7 +108,7 @@ class GraphQlHandler(BaseHTTPRequestHandler):
                     "securityRuntime": {
                         "tlsProtocol": tls_version,
                         "cryptoProvider": "rustls + ring",
-                        "asyncRuntime": f"Kotlin Dispatchers.IO ({client_platform})",
+                        "asyncRuntime": async_runtime,
                     },
                     "projects": MOCK_PROJECTS[:limit],
                 }

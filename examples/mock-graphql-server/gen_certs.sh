@@ -4,16 +4,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CERT_DIR="${1:-$SCRIPT_DIR/.certs}"
-ASSETS_DIR="$REPO_ROOT/examples/android-graphql-sample/app/src/main/assets"
+ANDROID_ASSETS_DIR="$REPO_ROOT/examples/android-graphql-sample/app/src/main/assets"
+IOS_RESOURCES_DIR="$REPO_ROOT/examples/ios-graphql-sample/Resources"
 
-mkdir -p "$CERT_DIR" "$ASSETS_DIR"
+mkdir -p "$CERT_DIR" "$ANDROID_ASSETS_DIR" "$IOS_RESOURCES_DIR"
 
 # 1. Generate ephemeral ECDSA P-256 Root CA
 openssl ecparam -name prime256v1 -genkey -noout -out "$CERT_DIR/ca.key"
 openssl req -x509 -new -nodes \
   -key "$CERT_DIR/ca.key" \
   -sha256 -days 30 \
-  -subj "/CN=secure_http Mock GraphQL Root CA" \
+  -subj "/CN=unireq Mock GraphQL Root CA" \
   -addext "basicConstraints=critical,CA:TRUE" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -out "$CERT_DIR/ca.crt"
@@ -47,8 +48,9 @@ openssl x509 -req \
 
 rm -f "$CERT_DIR/server.csr" "$CERT_DIR/ext.cnf" "$CERT_DIR/ca.srl"
 
-# 4. Copy ONLY the public Root CA cert into Android assets (private keys never enter the APK)
-cp "$CERT_DIR/ca.crt" "$ASSETS_DIR/mock_root_ca.pem"
+# 4. Copy ONLY the public Root CA cert into Android assets & iOS bundle resources
+cp "$CERT_DIR/ca.crt" "$ANDROID_ASSETS_DIR/mock_root_ca.pem"
+cp "$CERT_DIR/ca.crt" "$IOS_RESOURCES_DIR/mock_root_ca.pem"
 
 echo "Generated TLS 1.3 mock certificates in: $CERT_DIR"
-echo "Copied public Root CA to: $ASSETS_DIR/mock_root_ca.pem"
+echo "Copied public Root CA to Android assets and iOS resources"

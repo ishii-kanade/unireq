@@ -1,0 +1,58 @@
+name: UnireqGraphQlSample
+options:
+  bundleIdPrefix: com.example.unireq
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    AD_HOC_CODE_SIGNING_ALLOWED: YES
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+targets:
+  UnireqGraphQlSample:
+    type: application
+    platform: iOS
+    sources:
+      - path: UnireqGraphQlSample
+      - path: Generated
+      - path: Resources
+        buildPhase: resources
+        optional: true
+    dependencies:
+      - framework: Frameworks/unireqFFI.xcframework
+        embed: false
+      - sdk: Security.framework
+    info:
+      path: UnireqGraphQlSample/Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
+  UnireqGraphQlSampleTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: UnireqGraphQlSampleTests
+    dependencies:
+      - target: UnireqGraphQlSample
+  UnireqGraphQlSampleUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UnireqGraphQlSampleUITests
+    dependencies:
+      - target: UnireqGraphQlSample
+schemes:
+  UnireqGraphQlSample:
+    build:
+      targets:
+        UnireqGraphQlSample: all
+        UnireqGraphQlSampleTests: [test]
+        UnireqGraphQlSampleUITests: [test]
+    test:
+      targets:
+        - UnireqGraphQlSampleTests
+        - UnireqGraphQlSampleUITests

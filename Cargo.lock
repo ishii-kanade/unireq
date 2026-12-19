@@ -284,16 +284,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "secure_http"
-version = "0.1.0"
-dependencies = [
- "rustls",
- "uniffi",
- "ureq",
- "webpki-roots",
-]
-
-[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -514,6 +504,16 @@ dependencies = [
  "indexmap",
  "tempfile",
  "uniffi_internal_macros",
+]
+
+[[package]]
+name = "unireq"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "uniffi",
+ "ureq",
+ "webpki-roots",
 ]
 
 [[package]]
