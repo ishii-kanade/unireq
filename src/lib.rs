@@ -1,9 +1,14 @@
+mod cancel;
 mod client;
 mod tls;
 mod types;
 
-pub use client::{Client, DEFAULT_TIMEOUT_MS};
-pub use types::{HttpError, HttpMethod, HttpRequest, HttpResponse};
+pub use cancel::CancellationToken;
+pub use client::{Client, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_TIMEOUT_MS};
+pub use types::{
+    ClientOptions, DownloadResult, HttpError, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
+    TransferProgress,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -689,6 +694,686 @@ vlQaAe5/9WJ/bUqa+f42ArSp/ikAq8wvpC1a6brarJhv2lWNmbjPn7bB\n\
 
         assert_eq!(res.status, 200);
         assert_eq!(res.body, br#"{"data":{"ok":true}}"#);
+        server_handle.join().expect("server thread panicked");
+    }
+
+    // Offline ECDSA P-256 test mTLS client CA + client identity (valid 2026-12-19 to 2051-08-10).
+    const TEST_CLIENT_CA_CERT_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBsTCCAVegAwIBAgIUEmJFpmCDmypXkPibAh7p4iruj9EwCgYIKoZIzj0EAwIw\n\
+JTEjMCEGA1UEAwwadW5pcmVxIFRlc3QgQ2xpZW50IFJvb3QgQ0EwIBcNMjYxMjE5\n\
+MTY0NzEzWhgPMjA1MTA4MTAxNjQ3MTNaMCUxIzAhBgNVBAMMGnVuaXJlcSBUZXN0\n\
+IENsaWVudCBSb290IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEodRYCdTF\n\
+5qCb7DNkuBNjpq8fwNSFhMD92cq/sSf3ArRe/E8BI5ACqTvuFwJG4SlOLBBuS18p\n\
+uESiI4HXrArIp6NjMGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw\n\
+HQYDVR0OBBYEFAVb0wL0PTQ9tqRV8GGvRMeSlIglMB8GA1UdIwQYMBaAFAVb0wL0\n\
+PTQ9tqRV8GGvRMeSlIglMAoGCCqGSM49BAMCA0gAMEUCIH22OIq5QfJv9NkZXETK\n\
+WOZ6vOlRGi/Uvb+K9MUueQoOAiEAyyx/uij7hU1lWJ2BXmeQWJAwAVTcxgTNF/4u\n\
+XewaRlw=\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_CLIENT_CERT_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBwjCCAWigAwIBAgIUQYOHIPc1Apux5e2ejEX/caM3HccwCgYIKoZIzj0EAwIw\n\
+JTEjMCEGA1UEAwwadW5pcmVxIFRlc3QgQ2xpZW50IFJvb3QgQ0EwIBcNMjYxMjE5\n\
+MTY0NzEzWhgPMjA1MTA4MTAxNjQ3MTNaMCQxIjAgBgNVBAMMGXVuaXJlcS10ZXN0\n\
+LW1vYmlsZS1jbGllbnQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAT617u4iHnF\n\
+USjZR2o55Dim9C5X0os8rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN9\n\
+9MZRKxtO0ZGto3UwczAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNV\n\
+HSUEDDAKBggrBgEFBQcDAjAdBgNVHQ4EFgQU3MvMjJjQcGzIilfDoQa9aYLRibIw\n\
+HwYDVR0jBBgwFoAUBVvTAvQ9ND22pFXwYa9Ex5KUiCUwCgYIKoZIzj0EAwIDSAAw\n\
+RQIhAMnuvmNuK9E6FSfEelEG+TKzelirEbl08KY+IRkSBBLRAiAXXkdZMw8lw9nm\n\
+TE0YHW4i8P2Cmwr3L1KqfO57AmZHjA==\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_CLIENT_KEY_PEM: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgj1PEVPeloSpukj/o\n\
+D/FmqtEyngdN48kkZW5F0gekvHKhRANCAAT617u4iHnFUSjZR2o55Dim9C5X0os8\n\
+rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN99MZRKxtO0ZGt\n\
+-----END PRIVATE KEY-----\n";
+
+    fn test_server_spki_pin() -> String {
+        use base64::Engine;
+        let cert = CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM).expect("server cert");
+        let hash = crate::tls::cert_spki_sha256(&cert).expect("server SPKI SHA-256");
+        format!(
+            "sha256/{}",
+            base64::engine::general_purpose::STANDARD.encode(hash)
+        )
+    }
+
+    #[test]
+    fn spki_pinning_accepts_primary_and_backup_pin_and_rejects_mismatch() {
+        use base64::Engine;
+        let valid_pin = test_server_spki_pin();
+        let wrong_pin = format!(
+            "sha256/{}",
+            base64::engine::general_purpose::STANDARD.encode([0x42u8; 32])
+        );
+
+        // Construction validation: empty or malformed pins must fail cleanly.
+        assert!(matches!(
+            Client::with_spki_pins(vec![], 5_000),
+            Err(HttpError::TlsError { .. })
+        ));
+        assert!(matches!(
+            Client::with_spki_pins(vec!["invalid-prefix".to_string()], 5_000),
+            Err(HttpError::TlsError { .. })
+        ));
+        assert!(matches!(
+            Client::with_spki_pins(vec!["sha256/AAAA".to_string()], 5_000),
+            Err(HttpError::TlsError { .. })
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            // Serve 2 successful pinned requests (primary pin, backup pin) + 1 rejected mismatch.
+            for idx in 0..3 {
+                let (tcp, _) = listener.accept().expect("accept");
+                let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                if let Some(_req) = read_http_request(&mut tls, &mut leftover) {
+                    write_http_response(&mut tls, 200, &[], format!("ok-{idx}").as_bytes());
+                }
+            }
+        });
+
+        // 1. Primary pin matches.
+        let primary_client = Client::with_custom_root_and_spki_pins(
+            TEST_CA_CERT_PEM.to_vec(),
+            vec![valid_pin.clone()],
+            5_000,
+        )
+        .expect("primary pin client");
+        let res1 = primary_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/pin1"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("matching primary SPKI pin should succeed");
+        assert_eq!(res1.status, 200);
+
+        // 2. Backup pin matches (wrong primary + valid backup).
+        let backup_client = Client::with_custom_root_and_spki_pins(
+            TEST_CA_CERT_PEM.to_vec(),
+            vec![wrong_pin.clone(), valid_pin],
+            5_000,
+        )
+        .expect("backup pin client");
+        let res2 = backup_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/pin2"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("matching backup SPKI pin should succeed");
+        assert_eq!(res2.status, 200);
+
+        // 3. Mismatched pin must fail with HttpError::TlsError.
+        let bad_client = Client::with_custom_root_and_spki_pins(
+            TEST_CA_CERT_PEM.to_vec(),
+            vec![wrong_pin],
+            5_000,
+        )
+        .expect("wrong pin client");
+        let err = bad_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/pin3"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("mismatched SPKI pin must be rejected");
+        assert!(
+            matches!(err, HttpError::TlsError { .. }),
+            "expected HttpError::TlsError for SPKI mismatch, got {err:?}"
+        );
+
+        server_handle.join().expect("server thread panicked");
+    }
+
+    #[test]
+    fn mtls_client_identity_authenticates_over_tls13_and_rejects_missing_cert() {
+        // Invalid client PEM inputs fail cleanly at construction.
+        assert!(matches!(
+            Client::with_client_identity(b"bad".to_vec(), TEST_CLIENT_KEY_PEM.to_vec(), None, 5_000),
+            Err(HttpError::TlsError { .. })
+        ));
+        assert!(matches!(
+            Client::with_client_identity(TEST_CLIENT_CERT_PEM.to_vec(), b"bad".to_vec(), None, 5_000),
+            Err(HttpError::TlsError { .. })
+        ));
+
+        let mut client_ca_store = RootCertStore::empty();
+        client_ca_store
+            .add(CertificateDer::from_pem_slice(TEST_CLIENT_CA_CERT_PEM).expect("client CA"))
+            .expect("add client CA");
+        let provider = ring_crypto_provider();
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_ca_store),
+            Arc::clone(&provider),
+        )
+        .build()
+        .expect("build client verifier");
+
+        let server_cert =
+            CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM).expect("server cert");
+        let server_key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM).expect("server key");
+        let mtls_server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(vec![server_cert], server_key)
+                .expect("mTLS server config"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server_handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().expect("accept");
+                let conn = ServerConnection::new(Arc::clone(&mtls_server_cfg)).expect("conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                if let Some(req) = read_http_request(&mut tls, &mut leftover) {
+                    assert_eq!(req.path, "/mtls");
+                    assert!(
+                        tls.conn.peer_certificates().is_some_and(|c| !c.is_empty()),
+                        "expected verified client certificate"
+                    );
+                    write_http_response(&mut tls, 200, &[], b"mtls-ok");
+                }
+            }
+        });
+
+        // 1. Client with valid mTLS identity succeeds.
+        let mtls_client = Client::with_client_identity(
+            TEST_CLIENT_CERT_PEM.to_vec(),
+            TEST_CLIENT_KEY_PEM.to_vec(),
+            Some(TEST_CA_CERT_PEM.to_vec()),
+            5_000,
+        )
+        .expect("mTLS client");
+        let res = mtls_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/mtls"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("mTLS request should succeed");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, b"mtls-ok");
+
+        // 2. Client without client certificate is rejected by the mTLS server.
+        let no_cert_client = test_client(5_000);
+        let err = no_cert_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/mtls"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("missing client cert must fail against mTLS server");
+        assert!(
+            matches!(err, HttpError::TlsError { .. } | HttpError::NetworkError { .. }),
+            "expected TLS/transport failure on mTLS rejection, got {err:?}"
+        );
+
+        server_handle.join().expect("server thread panicked");
+    }
+
+    #[test]
+    fn preserves_multiple_set_cookie_headers_and_supports_head_and_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg).expect("conn");
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut leftover = Vec::new();
+
+            // 1. GET with two Set-Cookie headers containing commas in Expires.
+            let r1 = read_http_request(&mut tls, &mut leftover).expect("req1");
+            assert_eq!(r1.method, "GET");
+            let raw_resp1 = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Set-Cookie: sid=abc123; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Secure; HttpOnly\r\n",
+                "Set-Cookie: theme=dark; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Path=/\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "ok"
+            );
+            tls.write_all(raw_resp1.as_bytes()).expect("write resp1");
+            tls.flush().expect("flush");
+
+            // 2. HEAD
+            let r2 = read_http_request(&mut tls, &mut leftover).expect("req2");
+            assert_eq!(r2.method, "HEAD");
+            let raw_resp2 = "HTTP/1.1 200 OK\r\nX-Head-Check: yes\r\nContent-Length: 100\r\n\r\n";
+            tls.write_all(raw_resp2.as_bytes()).expect("write resp2");
+            tls.flush().expect("flush");
+
+            // 3. OPTIONS
+            let r3 = read_http_request(&mut tls, &mut leftover).expect("req3");
+            assert_eq!(r3.method, "OPTIONS");
+            write_http_response(
+                &mut tls,
+                204,
+                &[("Allow", "GET, POST, HEAD, OPTIONS")],
+                b"",
+            );
+        });
+
+        let client = test_client(5_000);
+
+        let r1 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/cookies"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("GET cookies");
+        let cookies: Vec<&str> = r1
+            .header_entries
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+            .map(|h| h.value.as_str())
+            .collect();
+        assert_eq!(
+            cookies,
+            vec![
+                "sid=abc123; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Secure; HttpOnly",
+                "theme=dark; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Path=/",
+            ]
+        );
+
+        let r2 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/head"),
+                method: HttpMethod::Head,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("HEAD");
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.headers.get("x-head-check").map(String::as_str), Some("yes"));
+        assert!(r2.body.is_empty());
+
+        let r3 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/opts"),
+                method: HttpMethod::Options,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("OPTIONS");
+        assert_eq!(r3.status, 204);
+        assert_eq!(
+            r3.headers.get("allow").map(String::as_str),
+            Some("GET, POST, HEAD, OPTIONS")
+        );
+
+        server_handle.join().expect("server thread panicked");
+    }
+
+    #[test]
+    fn client_options_enforces_response_size_limit_redirect_policy_and_strips_sensitive_redirect_headers() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind A");
+        let port_a = listener_a.local_addr().expect("addr A").port();
+        let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind B");
+        let port_b = listener_b.local_addr().expect("addr B").port();
+        let server_cfg = test_server_config();
+
+        let cfg_a = Arc::clone(&server_cfg);
+        let handle_a = thread::spawn(move || {
+            // 1. Oversized body (128 bytes)
+            {
+                let (tcp, _) = listener_a.accept().expect("accept A1");
+                let conn = ServerConnection::new(Arc::clone(&cfg_a)).expect("conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                let req = read_http_request(&mut tls, &mut leftover).expect("req A1");
+                assert_eq!(req.headers.get("user-agent").map(String::as_str), Some("unireq-test/0.2"));
+                write_http_response(&mut tls, 200, &[], &[b'X'; 128]);
+            }
+            // 2. 302 redirect (client has max_redirects = 0 -> returns 302 directly)
+            {
+                let (tcp, _) = listener_a.accept().expect("accept A2");
+                let conn = ServerConnection::new(Arc::clone(&cfg_a)).expect("conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                let _ = read_http_request(&mut tls, &mut leftover).expect("req A2");
+                let loc = format!("https://127.0.0.1:{port_b}/target");
+                write_http_response(&mut tls, 302, &[("Location", loc.as_str())], b"");
+            }
+            // 3. 302 cross-origin redirect https://localhost:A -> https://127.0.0.1:B
+            {
+                let (tcp, _) = listener_a.accept().expect("accept A3");
+                let conn = ServerConnection::new(Arc::clone(&cfg_a)).expect("conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                let req = read_http_request(&mut tls, &mut leftover).expect("req A3");
+                assert_eq!(
+                    req.headers.get("authorization").map(String::as_str),
+                    Some("Bearer secret-token")
+                );
+                assert_eq!(
+                    req.headers.get("cookie").map(String::as_str),
+                    Some("session=topsecret")
+                );
+                let loc = format!("https://127.0.0.1:{port_b}/target");
+                write_http_response(&mut tls, 302, &[("Location", loc.as_str())], b"");
+            }
+        });
+
+        let cfg_b = Arc::clone(&server_cfg);
+        let handle_b = thread::spawn(move || {
+            let (tcp, _) = listener_b.accept().expect("accept B");
+            let conn = ServerConnection::new(cfg_b).expect("conn");
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut leftover = Vec::new();
+            let req = read_http_request(&mut tls, &mut leftover).expect("req B");
+            assert_eq!(req.path, "/target");
+            assert!(
+                !req.headers.contains_key("authorization"),
+                "Authorization header MUST be stripped on cross-origin redirect"
+            );
+            assert!(
+                !req.headers.contains_key("cookie"),
+                "Cookie header MUST be stripped on cross-origin redirect"
+            );
+            write_http_response(&mut tls, 200, &[], b"redirected-clean");
+        });
+
+        // 1. ResponseTooLarge + custom User-Agent + max_redirects = 0
+        let strict_client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                connect_timeout_ms: Some(2_000),
+                read_timeout_ms: Some(2_000),
+                max_redirects: Some(0),
+                max_response_body_bytes: Some(32),
+                user_agent: Some("unireq-test/0.2".to_string()),
+            },
+        )
+        .expect("strict client");
+
+        let err = strict_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port_a}/big"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("128-byte body must exceed 32-byte limit");
+        assert!(
+            matches!(err, HttpError::ResponseTooLarge { limit_bytes: 32, .. }),
+            "expected ResponseTooLarge(32), got {err:?}"
+        );
+
+        let r302 = strict_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port_a}/redirect-disabled"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("max_redirects=0 returns 302 directly");
+        assert_eq!(r302.status, 302);
+
+        // 2. Cross-origin redirect strips Authorization and Cookie headers
+        let redirect_client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                max_redirects: Some(5),
+                ..Default::default()
+            },
+        )
+        .expect("redirect client");
+
+        let res = redirect_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port_a}/cross-origin"),
+                method: HttpMethod::Get,
+                headers: HashMap::from([
+                    ("Authorization".to_string(), "Bearer secret-token".to_string()),
+                    ("Cookie".to_string(), "session=topsecret".to_string()),
+                ]),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("cross-origin HTTPS redirect should succeed");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, b"redirected-clean");
+
+        handle_a.join().expect("server A panicked");
+        handle_b.join().expect("server B panicked");
+    }
+
+    #[test]
+    fn cancellation_token_aborts_pre_cancelled_and_in_flight_requests() {
+        let client = test_client(10_000);
+
+        // 1. Pre-cancelled token rejects immediately before network I/O.
+        let pre = crate::CancellationToken::new();
+        assert!(!pre.is_cancelled());
+        pre.cancel();
+        assert!(pre.is_cancelled());
+        let err = client
+            .send_cancellable(
+                HttpRequest {
+                    url: "https://localhost:1/never-called".to_string(),
+                    method: HttpMethod::Get,
+                    headers: HashMap::new(),
+                    body: None,
+                    timeout_ms: None,
+                },
+                Arc::clone(&pre),
+            )
+            .expect_err("pre-cancelled token must abort immediately");
+        assert!(matches!(err, HttpError::Cancelled { .. }), "got {err:?}");
+
+        // 2. Mid-flight cancellation wakes blocked socket well before 10s timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg).expect("conn");
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut leftover = Vec::new();
+            let _req = read_http_request(&mut tls, &mut leftover);
+            // Stall intentionally so the client's CancellationToken triggers first.
+            thread::sleep(Duration::from_secs(3));
+        });
+
+        let token = crate::CancellationToken::new();
+        let token_canceller = Arc::clone(&token);
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            token_canceller.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let err = client
+            .send_cancellable(
+                HttpRequest {
+                    url: format!("https://localhost:{port}/slow"),
+                    method: HttpMethod::Get,
+                    headers: HashMap::new(),
+                    body: None,
+                    timeout_ms: Some(10_000),
+                },
+                token,
+            )
+            .expect_err("in-flight request must be cancelled");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, HttpError::Cancelled { .. }),
+            "expected HttpError::Cancelled, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt cancellation (<2s), took {elapsed:?}"
+        );
+
+        cancel_thread.join().expect("cancel thread panicked");
+        server_handle.join().expect("server thread panicked");
+    }
+
+    #[test]
+    fn file_streaming_download_and_upload_report_progress_and_preserve_bytes() {
+        use std::sync::Mutex;
+
+        type ProgressEvents = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
+
+        struct RecordingProgress {
+            events: ProgressEvents,
+        }
+        impl crate::TransferProgress for RecordingProgress {
+            fn on_progress(&self, bytes_transferred: u64, total_bytes: Option<u64>) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((bytes_transferred, total_bytes));
+            }
+        }
+
+        // 200 KiB deterministic payload (> 3 chunks of 64 KiB).
+        let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_download = payload.clone();
+        let expected_upload = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            // 1. Download endpoint
+            {
+                let (tcp, _) = listener.accept().expect("accept download");
+                let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                let req = read_http_request(&mut tls, &mut leftover).expect("download req");
+                assert_eq!(req.method, "GET");
+                assert_eq!(req.path, "/blob.bin");
+                write_http_response(
+                    &mut tls,
+                    200,
+                    &[("Content-Type", "application/octet-stream")],
+                    &expected_download,
+                );
+            }
+            // 2. Upload endpoint
+            {
+                let (tcp, _) = listener.accept().expect("accept upload");
+                let conn = ServerConnection::new(server_cfg).expect("conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut leftover = Vec::new();
+                let req = read_http_request(&mut tls, &mut leftover).expect("upload req");
+                assert_eq!(req.method, "PUT");
+                assert_eq!(req.path, "/upload.bin");
+                assert_eq!(req.body, expected_upload);
+                write_http_response(&mut tls, 201, &[], b"uploaded");
+            }
+        });
+
+        let client = test_client(10_000);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "unireq_stream_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let dl_path = temp_dir.join("downloaded.bin");
+
+        // Download to file
+        let dl_events = Arc::new(Mutex::new(Vec::new()));
+        let dl_res = client
+            .download_to_file(
+                HttpRequest {
+                    url: format!("https://localhost:{port}/blob.bin"),
+                    method: HttpMethod::Get,
+                    headers: HashMap::new(),
+                    body: None,
+                    timeout_ms: None,
+                },
+                dl_path.to_string_lossy().into_owned(),
+                Some(Box::new(RecordingProgress {
+                    events: Arc::clone(&dl_events),
+                })),
+            )
+            .expect("download_to_file should succeed");
+
+        assert_eq!(dl_res.status, 200);
+        assert_eq!(dl_res.bytes_written, payload.len() as u64);
+        assert_eq!(std::fs::read(&dl_path).expect("read downloaded"), payload);
+        let dl_recorded = dl_events.lock().unwrap();
+        assert!(dl_recorded.len() >= 3, "expected multiple chunk callbacks");
+        assert_eq!(
+            dl_recorded.last().copied(),
+            Some((payload.len() as u64, Some(payload.len() as u64)))
+        );
+
+        // Upload that same file back
+        let ul_events = Arc::new(Mutex::new(Vec::new()));
+        let ul_res = client
+            .upload_from_file(
+                HttpRequest {
+                    url: format!("https://localhost:{port}/upload.bin"),
+                    method: HttpMethod::Put,
+                    headers: HashMap::from([(
+                        "Content-Type".to_string(),
+                        "application/octet-stream".to_string(),
+                    )]),
+                    body: None,
+                    timeout_ms: None,
+                },
+                dl_path.to_string_lossy().into_owned(),
+                Some(Box::new(RecordingProgress {
+                    events: Arc::clone(&ul_events),
+                })),
+            )
+            .expect("upload_from_file should succeed");
+
+        assert_eq!(ul_res.status, 201);
+        assert_eq!(ul_res.body, b"uploaded");
+        let ul_recorded = ul_events.lock().unwrap();
+        assert!(ul_recorded.len() >= 3, "expected multiple upload callbacks");
+        assert_eq!(
+            ul_recorded.last().copied(),
+            Some((payload.len() as u64, Some(payload.len() as u64)))
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
         server_handle.join().expect("server thread panicked");
     }
 }
