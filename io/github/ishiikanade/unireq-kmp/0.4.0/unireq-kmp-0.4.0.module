@@ -1,0 +1,280 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.ishiikanade",
+    "module": "unireq-kmp",
+    "version": "0.4.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.10.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "metadataApiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.platform.type": "common"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp-metadata-0.4.0.jar",
+          "url": "unireq-kmp-0.4.0.jar",
+          "size": 4592,
+          "sha512": "231043824178f34174c07b02d571a63a511117097252dbc70ff881119e5dcbd287eb04817198cf51045dcde681f758009b7a08d2ccd75bfc349f7488d0dc68fa",
+          "sha256": "e3a4f043fe7bcf22dc3df8b40e79f0e5e45018ad0a26a0ea70cd0bfe2d539007",
+          "sha1": "20812c38417100c17b39ed7ca9fc273631dce523",
+          "md5": "f5fce7c226fb0890a14171cc6512f14e"
+        }
+      ]
+    },
+    {
+      "name": "metadataSourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.platform.type": "common"
+      },
+      "files": [
+        {
+          "name": "unireq-kmp-kotlin-0.4.0-sources.jar",
+          "url": "unireq-kmp-0.4.0-sources.jar",
+          "size": 8599,
+          "sha512": "7ab6414f5bc2a5221c48b824e669997069383774789b5cf0056e579e201935baaa96fa499e4747948c8bd917e409fc7efe631faf41a64b6f05bb1d5187574e28",
+          "sha256": "54e67aca55419a92a8dcd3bf6e997bfa69e15208a5cb837d02a71f2bee603295",
+          "sha1": "75509a6c0fc5c4d641a1eb1e5c43421da2b160c9",
+          "md5": "06fbb392c5c9da6c3044e29ffb075295"
+        }
+      ]
+    },
+    {
+      "name": "releaseApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-android/0.4.0/unireq-kmp-android-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-android",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "releaseRuntimeElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-android/0.4.0/unireq-kmp-android-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-android",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "releaseSourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-android/0.4.0/unireq-kmp-android-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-android",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosArm64ApiElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iosarm64/0.4.0/unireq-kmp-iosarm64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iosarm64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosArm64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iosarm64/0.4.0/unireq-kmp-iosarm64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iosarm64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosArm64MetadataElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iosarm64/0.4.0/unireq-kmp-iosarm64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iosarm64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64ApiElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iossimulatorarm64/0.4.0/unireq-kmp-iossimulatorarm64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iossimulatorarm64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iossimulatorarm64/0.4.0/unireq-kmp-iossimulatorarm64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iossimulatorarm64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64MetadataElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iossimulatorarm64/0.4.0/unireq-kmp-iossimulatorarm64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iossimulatorarm64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosX64ApiElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iosx64/0.4.0/unireq-kmp-iosx64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iosx64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosX64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iosx64/0.4.0/unireq-kmp-iosx64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iosx64",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "name": "iosX64MetadataElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../unireq-kmp-iosx64/0.4.0/unireq-kmp-iosx64-0.4.0.module",
+        "group": "io.github.ishiikanade",
+        "module": "unireq-kmp-iosx64",
+        "version": "0.4.0"
+      }
+    }
+  ]
+}
