@@ -5,7 +5,7 @@ plugins {
     signing
 }
 
-val libVersion = providers.gradleProperty("unireqVersion").getOrElse("0.3.0")
+val libVersion = providers.gradleProperty("unireqVersion").getOrElse("0.4.0")
 
 android {
     namespace = "io.github.ishiikanade.unireq"
@@ -52,7 +52,7 @@ afterEvaluate {
 
                 pom {
                     name.set("unireq")
-                    description.set("TLS 1.3-only unified HTTP/1.1, HTTP/2 & HTTP/3 (QUIC) client core for Android, iOS, and KMP built with Rust + UniFFI")
+                    description.set("TLS 1.3-only unified HTTP/1.1, HTTP/2, HTTP/3 (QUIC) & SSE streaming client core for Android, iOS, and KMP built with Rust + UniFFI")
                     url.set("https://github.com/ishii-kanade/unireq")
                     licenses {
                         license {
