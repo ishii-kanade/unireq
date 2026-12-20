@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::cancel::CancellationToken;
+use crate::h3_client::{H3ResponseStream, H3Transport, recv_h3_chunk, strip_ipv6_brackets};
 use crate::runtime::block_on_runtime;
 use crate::tls::{
     CertVerifierSource, ClientIdentity, build_tls13_client_config, parse_client_identity_pem,
@@ -46,7 +47,7 @@ pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS: u32 = 10;
 
 /// Fixed streaming chunk size (64 KiB) for file-backed transfers.
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Request body supporting both zero-overhead in-memory payloads and backpressured
 /// 64 KiB chunked file streaming without buffering entire files in RAM.
@@ -293,7 +294,7 @@ fn resolve_redirect_url(current: &Uri, location: &str) -> Result<String, HttpErr
     }
 }
 
-fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     let s = name.as_str();
     s == "connection"
         || s == "keep-alive"
@@ -302,7 +303,49 @@ fn is_hop_by_hop_header(name: &HeaderName) -> bool {
         || s == "upgrade"
 }
 
-enum UploadPayload {
+pub(crate) async fn race_with_deadline_and_cancel<F, T>(
+    fut: F,
+    deadline: Instant,
+    token: Option<&CancellationToken>,
+    cancel_msg: &'static str,
+) -> Result<T, HttpError>
+where
+    F: std::future::Future<Output = Result<T, HttpError>>,
+{
+    if let Some(tok) = token
+        && tok.is_cancelled()
+    {
+        return Err(HttpError::Cancelled {
+            reason: cancel_msg.to_string(),
+        });
+    }
+
+    match token {
+        Some(tok) => {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => Err(HttpError::Cancelled {
+                    reason: cancel_msg.to_string(),
+                }),
+                _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout {
+                    reason: "request exceeded timeout budget".to_string(),
+                }),
+                res = fut => res,
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout {
+                    reason: "request exceeded timeout budget".to_string(),
+                }),
+                res = fut => res,
+            }
+        }
+    }
+}
+
+pub(crate) enum UploadPayload {
     None,
     InMemory(Bytes),
     File {
@@ -312,9 +355,64 @@ enum UploadPayload {
     },
 }
 
+enum TransportResponse {
+    Hyper(hyper::Response<Incoming>),
+    H3(Box<H3ResponseStream>),
+}
+
+impl TransportResponse {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Hyper(r) => r.status(),
+            Self::H3(r) => r.head.status(),
+        }
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        match self {
+            Self::Hyper(r) => r.headers(),
+            Self::H3(r) => r.head.headers(),
+        }
+    }
+
+    fn http_version(&self) -> HttpProtocol {
+        match self {
+            Self::Hyper(r) => protocol_from_version(r.version()),
+            Self::H3(_) => HttpProtocol::Http3,
+        }
+    }
+
+    async fn next_data_chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+        match self {
+            Self::Hyper(resp) => loop {
+                match resp.body_mut().frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data()
+                            && !data.is_empty()
+                        {
+                            return Ok(Some(data));
+                        }
+                    }
+                    Some(Err(err)) => return Err(map_hyper_error(err)),
+                    None => return Ok(None),
+                }
+            },
+            Self::H3(resp) => loop {
+                match recv_h3_chunk(&mut resp.stream).await? {
+                    Some(data) if !data.is_empty() => return Ok(Some(data)),
+                    Some(_) => continue,
+                    None => return Ok(None),
+                }
+            },
+        }
+    }
+}
+
 struct ClientInner {
     hyper_client: HyperClient<HttpsConnector<HttpConnector>, RequestBody>,
+    h3_transport: H3Transport,
     default_timeout_ms: u64,
+    connect_timeout_ms: Option<u64>,
     read_timeout_ms: Option<u64>,
     max_redirects: u32,
     max_response_body_bytes: u64,
@@ -323,48 +421,6 @@ struct ClientInner {
 }
 
 impl ClientInner {
-    async fn race_with_deadline_and_cancel<F, T>(
-        fut: F,
-        deadline: Instant,
-        token: Option<&CancellationToken>,
-        cancel_msg: &'static str,
-    ) -> Result<T, HttpError>
-    where
-        F: std::future::Future<Output = Result<T, HttpError>>,
-    {
-        if let Some(tok) = token
-            && tok.is_cancelled()
-        {
-            return Err(HttpError::Cancelled {
-                reason: cancel_msg.to_string(),
-            });
-        }
-
-        match token {
-            Some(tok) => {
-                tokio::select! {
-                    biased;
-                    _ = tok.cancelled() => Err(HttpError::Cancelled {
-                        reason: cancel_msg.to_string(),
-                    }),
-                    _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout {
-                        reason: "request exceeded timeout budget".to_string(),
-                    }),
-                    res = fut => res,
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout {
-                        reason: "request exceeded timeout budget".to_string(),
-                    }),
-                    res = fut => res,
-                }
-            }
-        }
-    }
-
     async fn build_hyper_body(
         payload: &UploadPayload,
     ) -> Result<(RequestBody, Option<u64>), HttpError> {
@@ -424,12 +480,6 @@ impl ClientInner {
         deadline: Instant,
         token: Option<&CancellationToken>,
     ) -> Result<hyper::Response<Incoming>, HttpError> {
-        if self.http_version_policy == HttpVersionPolicy::Http3Only {
-            return Err(HttpError::NetworkError {
-                reason: "HTTP/3 transport is not yet enabled in this build".to_string(),
-            });
-        }
-
         let (body, exact_len) = Self::build_hyper_body(payload).await?;
 
         let mut req_builder = Request::builder().method(method.clone()).uri(uri.clone());
@@ -477,13 +527,170 @@ impl ClientInner {
                 .map_err(map_hyper_legacy_error)
         };
 
-        Self::race_with_deadline_and_cancel(
+        race_with_deadline_and_cancel(
             fut,
             deadline,
             token,
             "request cancelled during network I/O",
         )
         .await
+    }
+
+    fn fast_h3_fallback_deadline(&self, global_deadline: Instant) -> Instant {
+        let now = Instant::now();
+        let remaining = global_deadline.saturating_duration_since(now);
+        let configured = self
+            .connect_timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_millis(1_500));
+        let budget = configured
+            .min(remaining / 2)
+            .max(Duration::from_millis(250))
+            .min(remaining);
+        now + budget
+    }
+
+    fn is_non_fallback_error(err: &HttpError) -> bool {
+        // Security invariant: never fall back to TCP to mask TLS / cert / SPKI / mTLS failures,
+        // nor after explicit user cancellation or response-size rejection.
+        matches!(
+            err,
+            HttpError::TlsError { .. }
+                | HttpError::Cancelled { .. }
+                | HttpError::ResponseTooLarge { .. }
+                | HttpError::InsecureUrl { .. }
+                | HttpError::InvalidUrl { .. }
+                | HttpError::InvalidHeader { .. }
+        )
+    }
+
+    async fn send_single_hop(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &[(HeaderName, HeaderValue)],
+        payload: &UploadPayload,
+        deadline: Instant,
+        token: Option<&CancellationToken>,
+    ) -> Result<TransportResponse, HttpError> {
+        let origin = origin_key(uri);
+        let host_bare = strip_ipv6_brackets(uri.host().unwrap_or_default());
+
+        match self.http_version_policy {
+            HttpVersionPolicy::Http1Only | HttpVersionPolicy::Http2Only => {
+                let resp = self
+                    .send_single_hyper_hop(method, uri, headers, payload, deadline, token)
+                    .await?;
+                Ok(TransportResponse::Hyper(resp))
+            }
+            HttpVersionPolicy::Http3Only => {
+                let connect_deadline = self
+                    .connect_timeout_ms
+                    .map(|ms| deadline.min(Instant::now() + Duration::from_millis(ms)))
+                    .unwrap_or(deadline);
+                let h3_resp = self
+                    .h3_transport
+                    .send_single_hop(
+                        method,
+                        uri,
+                        host_bare,
+                        origin.1,
+                        host_bare,
+                        headers,
+                        self.user_agent.as_ref(),
+                        payload,
+                        connect_deadline,
+                        deadline,
+                        token,
+                    )
+                    .await?;
+                Ok(TransportResponse::H3(Box::new(h3_resp)))
+            }
+            HttpVersionPolicy::Http3Preferred => {
+                if !self.h3_transport.is_in_udp_cooldown(&origin) {
+                    let (target_host, target_port) =
+                        if let Some(alt) = self.h3_transport.lookup_alt_svc(&origin) {
+                            (alt.host, alt.port)
+                        } else {
+                            (host_bare.to_string(), origin.1)
+                        };
+                    let connect_deadline = self.fast_h3_fallback_deadline(deadline);
+                    match self
+                        .h3_transport
+                        .send_single_hop(
+                            method,
+                            uri,
+                            &target_host,
+                            target_port,
+                            host_bare,
+                            headers,
+                            self.user_agent.as_ref(),
+                            payload,
+                            connect_deadline,
+                            deadline,
+                            token,
+                        )
+                        .await
+                    {
+                        Ok(h3_resp) => return Ok(TransportResponse::H3(Box::new(h3_resp))),
+                        Err(err) => {
+                            if Self::is_non_fallback_error(&err) {
+                                return Err(err);
+                            }
+                            self.h3_transport.clear_alt_svc(&origin);
+                            self.h3_transport.record_udp_cooldown(origin.clone());
+                        }
+                    }
+                }
+
+                let resp = self
+                    .send_single_hyper_hop(method, uri, headers, payload, deadline, token)
+                    .await?;
+                self.h3_transport
+                    .record_alt_svc_headers(&origin, resp.headers());
+                Ok(TransportResponse::Hyper(resp))
+            }
+            HttpVersionPolicy::Auto => {
+                if !self.h3_transport.is_in_udp_cooldown(&origin)
+                    && let Some(alt) = self.h3_transport.lookup_alt_svc(&origin)
+                {
+                    let connect_deadline = self.fast_h3_fallback_deadline(deadline);
+                    match self
+                        .h3_transport
+                        .send_single_hop(
+                            method,
+                            uri,
+                            &alt.host,
+                            alt.port,
+                            host_bare,
+                            headers,
+                            self.user_agent.as_ref(),
+                            payload,
+                            connect_deadline,
+                            deadline,
+                            token,
+                        )
+                        .await
+                    {
+                        Ok(h3_resp) => return Ok(TransportResponse::H3(Box::new(h3_resp))),
+                        Err(err) => {
+                            if Self::is_non_fallback_error(&err) {
+                                return Err(err);
+                            }
+                            self.h3_transport.clear_alt_svc(&origin);
+                            self.h3_transport.record_udp_cooldown(origin.clone());
+                        }
+                    }
+                }
+
+                let resp = self
+                    .send_single_hyper_hop(method, uri, headers, payload, deadline, token)
+                    .await?;
+                self.h3_transport
+                    .record_alt_svc_headers(&origin, resp.headers());
+                Ok(TransportResponse::Hyper(resp))
+            }
+        }
     }
 
     async fn execute_with_redirects(
@@ -494,7 +701,7 @@ impl ClientInner {
         mut payload: UploadPayload,
         effective_timeout_ms: u64,
         token: Option<&CancellationToken>,
-    ) -> Result<(hyper::Response<Incoming>, Instant), HttpError> {
+    ) -> Result<(TransportResponse, Instant), HttpError> {
         let deadline = Instant::now() + Duration::from_millis(effective_timeout_ms);
         let mut current_uri = initial_uri;
         let mut current_method = initial_method;
@@ -503,7 +710,7 @@ impl ClientInner {
 
         loop {
             let response = self
-                .send_single_hyper_hop(
+                .send_single_hop(
                     &current_method,
                     &current_uri,
                     &current_headers,
@@ -570,43 +777,35 @@ impl ClientInner {
 
     async fn read_body_to_vec(
         &self,
-        mut body: Incoming,
+        response: &mut TransportResponse,
         global_deadline: Instant,
         token: Option<&CancellationToken>,
     ) -> Result<Vec<u8>, HttpError> {
         let mut out = Vec::new();
         loop {
             let step_deadline = self.next_read_deadline(global_deadline);
-            let next = Self::race_with_deadline_and_cancel(
-                async {
-                    match body.frame().await {
-                        Some(Ok(frame)) => Ok(Some(frame)),
-                        Some(Err(err)) => Err(map_hyper_error(err)),
-                        None => Ok(None),
-                    }
-                },
+            let next = race_with_deadline_and_cancel(
+                response.next_data_chunk(),
                 step_deadline,
                 token,
                 "request cancelled while reading response body",
             )
             .await?;
 
-            let Some(frame) = next else {
+            let Some(data) = next else {
                 break;
             };
-            if let Ok(data) = frame.into_data() {
-                let next_len = (out.len() as u64).saturating_add(data.len() as u64);
-                if next_len > self.max_response_body_bytes {
-                    return Err(HttpError::ResponseTooLarge {
-                        limit_bytes: self.max_response_body_bytes,
-                        reason: format!(
-                            "response body exceeded configured limit of {} bytes",
-                            self.max_response_body_bytes
-                        ),
-                    });
-                }
-                out.extend_from_slice(&data);
+            let next_len = (out.len() as u64).saturating_add(data.len() as u64);
+            if next_len > self.max_response_body_bytes {
+                return Err(HttpError::ResponseTooLarge {
+                    limit_bytes: self.max_response_body_bytes,
+                    reason: format!(
+                        "response body exceeded configured limit of {} bytes",
+                        self.max_response_body_bytes
+                    ),
+                });
             }
+            out.extend_from_slice(&data);
         }
         Ok(out)
     }
@@ -643,7 +842,7 @@ impl ClientInner {
             UploadPayload::None
         };
 
-        let (response, deadline) = self
+        let (mut response, deadline) = self
             .execute_with_redirects(
                 uri,
                 method,
@@ -655,10 +854,10 @@ impl ClientInner {
             .await?;
 
         let status = response.status().as_u16();
-        let http_version = protocol_from_version(response.version());
+        let http_version = response.http_version();
         let (headers, header_entries) = extract_response_headers(response.headers());
         let body = self
-            .read_body_to_vec(response.into_body(), deadline, token.as_deref())
+            .read_body_to_vec(&mut response, deadline, token.as_deref())
             .await?;
 
         Ok(HttpResponse {
@@ -702,7 +901,7 @@ impl ClientInner {
             UploadPayload::None
         };
 
-        let (response, deadline) = match self
+        let (mut response, deadline) = match self
             .execute_with_redirects(
                 uri,
                 method,
@@ -722,7 +921,7 @@ impl ClientInner {
         };
 
         let status = response.status().as_u16();
-        let http_version = protocol_from_version(response.version());
+        let http_version = response.http_version();
         let total_bytes = response
             .headers()
             .get(CONTENT_LENGTH)
@@ -730,27 +929,20 @@ impl ClientInner {
             .and_then(|s| s.parse::<u64>().ok());
         let (headers, header_entries) = extract_response_headers(response.headers());
 
-        let mut body = response.into_body();
         let mut bytes_written: u64 = 0;
 
         loop {
             let step_deadline = self.next_read_deadline(deadline);
-            let next = Self::race_with_deadline_and_cancel(
-                async {
-                    match body.frame().await {
-                        Some(Ok(frame)) => Ok(Some(frame)),
-                        Some(Err(err)) => Err(map_hyper_error(err)),
-                        None => Ok(None),
-                    }
-                },
+            let next = race_with_deadline_and_cancel(
+                response.next_data_chunk(),
                 step_deadline,
                 None,
                 "download cancelled",
             )
             .await;
 
-            let frame = match next {
-                Ok(Some(f)) => f,
+            let data = match next {
+                Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(err) => {
                     drop(out_file);
@@ -759,33 +951,31 @@ impl ClientInner {
                 }
             };
 
-            if let Ok(data) = frame.into_data() {
-                for slice in data.chunks(STREAM_CHUNK_BYTES) {
-                    let next_total = bytes_written.saturating_add(slice.len() as u64);
-                    if next_total > self.max_response_body_bytes {
-                        drop(out_file);
-                        let _ = tokio::fs::remove_file(dest).await;
-                        return Err(HttpError::ResponseTooLarge {
-                            limit_bytes: self.max_response_body_bytes,
-                            reason: format!(
-                                "downloaded response exceeded limit of {} bytes",
-                                self.max_response_body_bytes
-                            ),
-                        });
-                    }
+            for slice in data.chunks(STREAM_CHUNK_BYTES) {
+                let next_total = bytes_written.saturating_add(slice.len() as u64);
+                if next_total > self.max_response_body_bytes {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(HttpError::ResponseTooLarge {
+                        limit_bytes: self.max_response_body_bytes,
+                        reason: format!(
+                            "downloaded response exceeded limit of {} bytes",
+                            self.max_response_body_bytes
+                        ),
+                    });
+                }
 
-                    if let Err(e) = out_file.write_all(slice).await {
-                        drop(out_file);
-                        let _ = tokio::fs::remove_file(dest).await;
-                        return Err(HttpError::NetworkError {
-                            reason: format!("failed writing to '{destination_path}': {e}"),
-                        });
-                    }
+                if let Err(e) = out_file.write_all(slice).await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(HttpError::NetworkError {
+                        reason: format!("failed writing to '{destination_path}': {e}"),
+                    });
+                }
 
-                    bytes_written = next_total;
-                    if let Some(ref cb) = progress {
-                        cb.on_progress(bytes_written, total_bytes);
-                    }
+                bytes_written = next_total;
+                if let Some(ref cb) = progress {
+                    cb.on_progress(bytes_written, total_bytes);
                 }
             }
         }
@@ -837,7 +1027,7 @@ impl ClientInner {
             progress,
         };
 
-        let (response, deadline) = self
+        let (mut response, deadline) = self
             .execute_with_redirects(
                 uri,
                 method,
@@ -849,11 +1039,9 @@ impl ClientInner {
             .await?;
 
         let status = response.status().as_u16();
-        let http_version = protocol_from_version(response.version());
+        let http_version = response.http_version();
         let (headers, header_entries) = extract_response_headers(response.headers());
-        let body = self
-            .read_body_to_vec(response.into_body(), deadline, None)
-            .await?;
+        let body = self.read_body_to_vec(&mut response, deadline, None).await?;
 
         Ok(HttpResponse {
             status,
@@ -900,6 +1088,7 @@ impl Client {
         };
 
         let tls_config = build_tls13_client_config(verifier, spki_pins, client_identity)?;
+        let h3_transport = H3Transport::new(tls_config.clone())?;
 
         let mut http_connector = HttpConnector::new();
         http_connector.enforce_http(false);
@@ -937,7 +1126,9 @@ impl Client {
         Ok(Self {
             inner: Arc::new(ClientInner {
                 hyper_client,
+                h3_transport,
                 default_timeout_ms,
+                connect_timeout_ms: options.connect_timeout_ms,
                 read_timeout_ms: options.read_timeout_ms,
                 max_redirects,
                 max_response_body_bytes,
@@ -1175,7 +1366,7 @@ impl Client {
     }
 }
 
-fn contains_rustls_error_chain(err: &(dyn StdError + 'static)) -> bool {
+pub(crate) fn contains_rustls_error_chain(err: &(dyn StdError + 'static)) -> bool {
     let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(e) = cur {
         if e.is::<rustls::Error>() {

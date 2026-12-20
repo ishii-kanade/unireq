@@ -7,17 +7,22 @@ import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withTagValue
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.equalTo
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import uniffi.unireq.Client
+import uniffi.unireq.ClientOptions
 import uniffi.unireq.HttpException
 import uniffi.unireq.HttpMethod
+import uniffi.unireq.HttpProtocol
 import uniffi.unireq.HttpRequest
+import uniffi.unireq.HttpVersionPolicy
 
 @RunWith(AndroidJUnit4::class)
 class MainActivityGraphQlEmulatorTest {
@@ -126,6 +131,35 @@ class MainActivityGraphQlEmulatorTest {
             } catch (_: HttpException.TlsException) {
                 // Expected: Android native X509TrustManager rejected the untrusted mock CA.
             }
+        }
+    }
+
+    @Test
+    fun http3PreferredFallsBackToTcpTls13OnEmulator() {
+        val caPem = InstrumentationRegistry.getInstrumentation()
+            .targetContext
+            .assets
+            .open(MainActivity.MOCK_ROOT_CA_ASSET)
+            .use { it.readBytes() }
+
+        Client.withCustomRootPemAndOptions(
+            caPem,
+            ClientOptions(
+                timeoutMs = 10_000UL,
+                connectTimeoutMs = 400UL,
+                httpVersionPolicy = HttpVersionPolicy.HTTP3_PREFERRED,
+            ),
+        ).use { client ->
+            val response = client.send(
+                HttpRequest(
+                    url = MainActivity.DEFAULT_EMULATOR_ENDPOINT,
+                    method = HttpMethod.POST,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = """{"query":"{ viewer { handle } }"}""".encodeToByteArray(),
+                ),
+            )
+            assertEquals(200, response.status.toInt())
+            assertEquals(HttpProtocol.HTTP11, response.httpVersion)
         }
     }
 }

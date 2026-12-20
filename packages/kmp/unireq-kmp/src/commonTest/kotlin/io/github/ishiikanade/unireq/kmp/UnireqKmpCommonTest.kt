@@ -53,4 +53,27 @@ class UnireqKmpCommonTest {
             assertEquals(5_000L, client.defaultTimeoutMs)
         }
     }
+
+    @Test
+    fun httpVersionPolicyOptionsAreAcceptedOnAllTargets() = runTest {
+        for (policy in listOf(
+            HttpVersionPolicy.AUTO,
+            HttpVersionPolicy.HTTP_3_PREFERRED,
+            HttpVersionPolicy.HTTP_3_ONLY,
+            HttpVersionPolicy.HTTP_2_ONLY,
+            HttpVersionPolicy.HTTP_1_ONLY,
+        )) {
+            UnireqClient.withOptions(
+                ClientOptions(
+                    timeoutMs = 4_000L,
+                    httpVersionPolicy = policy,
+                ),
+            ).use { client ->
+                assertEquals(4_000L, client.defaultTimeoutMs)
+                assertFailsWith<UnireqException.InsecureUrl> {
+                    client.send(HttpRequest(url = "http://example.com/policy-check"))
+                }
+            }
+        }
+    }
 }
