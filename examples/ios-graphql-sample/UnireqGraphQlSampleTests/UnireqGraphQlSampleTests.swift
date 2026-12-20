@@ -83,4 +83,30 @@ final class UnireqGraphQlSampleTests: XCTestCase {
             XCTFail("Expected HttpError.TlsError, got: \(error)")
         }
     }
+
+    func testHttp3PreferredFallsBackToTcpTls13OnSimulator() throws {
+        guard let certUrl = Bundle.main.url(forResource: "mock_root_ca", withExtension: "pem") else {
+            XCTFail("mock_root_ca.pem was not bundled into UnireqGraphQlSample.app")
+            return
+        }
+        let caPem = try Data(contentsOf: certUrl)
+        let client = try Client.withCustomRootPemAndOptions(
+            rootCaPem: caPem,
+            options: ClientOptions(
+                timeoutMs: 10_000,
+                connectTimeoutMs: 400,
+                httpVersionPolicy: .http3Preferred
+            )
+        )
+        let response = try client.send(
+            request: HttpRequest(
+                url: GraphQlRepository.defaultSimulatorEndpoint,
+                method: .post,
+                headers: ["Content-Type": "application/json"],
+                body: Data("{\"query\":\"{ viewer { handle } }\"}".utf8)
+            )
+        )
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.httpVersion, .http11)
+    }
 }

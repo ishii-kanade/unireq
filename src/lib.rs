@@ -1,5 +1,6 @@
 mod cancel;
 mod client;
+mod h3_client;
 mod kmp_ffi;
 mod runtime;
 mod tls;
@@ -1629,6 +1630,577 @@ rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN99MZRKxtO0ZGt\n\
         assert!(
             matches!(err, HttpError::TlsError { .. } | HttpError::NetworkError { .. }),
             "expected TlsError or NetworkError when server lacks h2, got {err:?}"
+        );
+    }
+
+    fn spawn_h3_server(
+        mut server_tls: ServerConfig,
+        expected_conns: usize,
+        blob_payload: Vec<u8>,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use bytes::{Buf, Bytes};
+
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls))
+            .expect("valid QUIC TLS 1.3 server config");
+        let quinn_server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+        let blob_arc = Arc::new(blob_payload);
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+
+        let handle = crate::runtime::shared_runtime().spawn(async move {
+            let endpoint = quinn::Endpoint::server(
+                quinn_server_cfg,
+                "127.0.0.1:0".parse().expect("valid loopback addr"),
+            )
+            .expect("bind QUIC server endpoint");
+            let port = endpoint.local_addr().expect("local addr").port();
+            let _ = port_tx.send(port);
+
+            for _ in 0..expected_conns {
+                let Some(incoming) = endpoint.accept().await else {
+                    break;
+                };
+                let accepted_inner = Arc::clone(&accepted_clone);
+                let blob_conn = Arc::clone(&blob_arc);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    accepted_inner.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let blob_req = Arc::clone(&blob_conn);
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let mut req_body = Vec::new();
+                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                                req_body.extend_from_slice(&bytes);
+                            }
+
+                            let path = req.uri().path().to_string();
+                            let method = req.method().as_str().to_string();
+
+                            if path.starts_with("/h3/req-") {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+
+                            let (resp, body_bytes) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/cookies") => {
+                                    let r = http::Response::builder()
+                                        .status(200)
+                                        .header("set-cookie", "a=1; Path=/")
+                                        .header("set-cookie", "b=2; Path=/")
+                                        .body(())
+                                        .expect("cookies resp");
+                                    (r, b"h3-cookies".to_vec())
+                                }
+                                ("POST", "/binary") => {
+                                    let r = http::Response::builder()
+                                        .status(201)
+                                        .header("content-type", "application/octet-stream")
+                                        .body(())
+                                        .expect("binary resp");
+                                    (r, req_body)
+                                }
+                                ("GET", "/blob.bin") => {
+                                    let r = http::Response::builder()
+                                        .status(200)
+                                        .header("content-length", blob_req.len().to_string())
+                                        .body(())
+                                        .expect("blob resp");
+                                    (r, (*blob_req).clone())
+                                }
+                                ("PUT", "/upload.bin") => {
+                                    assert_eq!(req_body, *blob_req);
+                                    let r = http::Response::builder()
+                                        .status(201)
+                                        .body(())
+                                        .expect("upload resp");
+                                    (r, b"h3-uploaded".to_vec())
+                                }
+                                _ => {
+                                    let r = http::Response::builder()
+                                        .status(200)
+                                        .header("x-proto", "h3")
+                                        .body(())
+                                        .expect("ok resp");
+                                    (r, format!("h3:{path}").into_bytes())
+                                }
+                            };
+
+                            if stream.send_response(resp).await.is_err() {
+                                return;
+                            }
+                            if !body_bytes.is_empty()
+                                && stream.send_data(Bytes::from(body_bytes)).await.is_err()
+                            {
+                                return;
+                            }
+                            let _ = stream.finish().await;
+                        });
+                    }
+                });
+            }
+        });
+
+        let port = port_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("QUIC server port");
+        (port, accepted, handle)
+    }
+
+    fn test_server_config_owned() -> ServerConfig {
+        let cert =
+            CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM).expect("valid server cert PEM");
+        let key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM).expect("valid server key PEM");
+        let provider = ring_crypto_provider();
+        ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("ring supports TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("valid server cert/key pair")
+    }
+
+    #[test]
+    fn http3_tls13_multiplexes_concurrent_requests_and_supports_file_streaming() {
+        use std::sync::Mutex;
+
+        type ProgressEvents = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
+        struct RecordingProgress {
+            events: ProgressEvents,
+        }
+        impl crate::TransferProgress for RecordingProgress {
+            fn on_progress(&self, bytes_transferred: u64, total_bytes: Option<u64>) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((bytes_transferred, total_bytes));
+            }
+        }
+
+        let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        let (port, accepted, _server) =
+            spawn_h3_server(test_server_config_owned(), 4, payload.clone());
+
+        let client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(10_000),
+                http_version_policy: Some(crate::HttpVersionPolicy::Http3Only),
+                ..Default::default()
+            },
+        )
+        .expect("Http3Only client");
+
+        // 1. Warm up a single QUIC connection.
+        let warm = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/h3/warm"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("HTTP/3 warm-up should succeed");
+        assert_eq!(warm.status, 200);
+        assert_eq!(warm.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(warm.body, b"h3:/h3/warm");
+
+        // 2. 8 concurrent multiplexed HTTP/3 requests over the single QUIC connection.
+        let mut workers = Vec::new();
+        for idx in 0..8usize {
+            let c = Arc::clone(&client);
+            workers.push(thread::spawn(move || {
+                let res = c
+                    .send(HttpRequest {
+                        url: format!("https://localhost:{port}/h3/req-{idx}"),
+                        method: HttpMethod::Get,
+                        headers: HashMap::new(),
+                        body: None,
+                        timeout_ms: None,
+                    })
+                    .expect("multiplexed H3 request should succeed");
+                assert_eq!(res.status, 200);
+                assert_eq!(res.http_version, crate::HttpProtocol::Http3);
+                assert_eq!(res.body, format!("h3:/h3/req-{idx}").into_bytes());
+            }));
+        }
+        for w in workers {
+            w.join().expect("H3 worker panicked");
+        }
+
+        // 3. Binary POST and repeated Set-Cookie over HTTP/3.
+        let bin_res = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/binary"),
+                method: HttpMethod::Post,
+                headers: HashMap::new(),
+                body: Some(vec![0x00, 0xff, 0x13, 0x37]),
+                timeout_ms: None,
+            })
+            .expect("HTTP/3 binary POST");
+        assert_eq!(bin_res.status, 201);
+        assert_eq!(bin_res.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(bin_res.body, vec![0x00, 0xff, 0x13, 0x37]);
+
+        let ck_res = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/cookies"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("HTTP/3 cookies GET");
+        let cookies: Vec<&str> = ck_res
+            .header_entries
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+            .map(|h| h.value.as_str())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
+
+        // 4. Streaming download_to_file and upload_from_file over HTTP/3.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "unireq_h3_stream_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let dl_path = temp_dir.join("h3_blob.bin");
+
+        let dl_events = Arc::new(Mutex::new(Vec::new()));
+        let dl_res = client
+            .download_to_file(
+                HttpRequest {
+                    url: format!("https://localhost:{port}/blob.bin"),
+                    method: HttpMethod::Get,
+                    headers: HashMap::new(),
+                    body: None,
+                    timeout_ms: None,
+                },
+                dl_path.to_string_lossy().into_owned(),
+                Some(Box::new(RecordingProgress {
+                    events: Arc::clone(&dl_events),
+                })),
+            )
+            .expect("HTTP/3 download_to_file");
+        assert_eq!(dl_res.status, 200);
+        assert_eq!(dl_res.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(dl_res.bytes_written, payload.len() as u64);
+        assert_eq!(std::fs::read(&dl_path).expect("read h3 blob"), payload);
+        assert!(dl_events.lock().unwrap().len() >= 3);
+
+        let ul_events = Arc::new(Mutex::new(Vec::new()));
+        let ul_res = client
+            .upload_from_file(
+                HttpRequest {
+                    url: format!("https://localhost:{port}/upload.bin"),
+                    method: HttpMethod::Put,
+                    headers: HashMap::new(),
+                    body: None,
+                    timeout_ms: None,
+                },
+                dl_path.to_string_lossy().into_owned(),
+                Some(Box::new(RecordingProgress {
+                    events: Arc::clone(&ul_events),
+                })),
+            )
+            .expect("HTTP/3 upload_from_file");
+        assert_eq!(ul_res.status, 201);
+        assert_eq!(ul_res.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(ul_res.body, b"h3-uploaded");
+        assert!(ul_events.lock().unwrap().len() >= 3);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "all HTTP/3 requests and file streams must multiplex over a single QUIC connection"
+        );
+    }
+
+    #[test]
+    fn http3_enforces_spki_pinning_mtls_and_rejects_untrusted_ca_without_fallback() {
+        use base64::Engine;
+
+        let (port, _, _server) = spawn_h3_server(test_server_config_owned(), 6, Vec::new());
+
+        // 1. Untrusted CA in Http3Preferred mode MUST return TlsError (never mask via TCP fallback).
+        let untrusted_pref_client = Client::with_options(crate::ClientOptions {
+            timeout_ms: Some(5_000),
+            connect_timeout_ms: Some(1_000),
+            http_version_policy: Some(crate::HttpVersionPolicy::Http3Preferred),
+            ..Default::default()
+        });
+        let err = untrusted_pref_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/untrusted"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("untrusted CA over QUIC must fail");
+        assert!(
+            matches!(err, HttpError::TlsError { .. }),
+            "expected HttpError::TlsError without fallback, got {err:?}"
+        );
+
+        // 2. SPKI pinning over HTTP/3: matching pin succeeds, wrong pin returns TlsError.
+        let valid_pin = test_server_spki_pin();
+        let wrong_pin = format!(
+            "sha256/{}",
+            base64::engine::general_purpose::STANDARD.encode([0x55u8; 32])
+        );
+        let h3_opts = crate::ClientOptions {
+            timeout_ms: Some(5_000),
+            http_version_policy: Some(crate::HttpVersionPolicy::Http3Only),
+            ..Default::default()
+        };
+
+        let ok_pin_client = Client::build_full(
+            h3_opts.clone(),
+            CertVerifierSource::CustomRootStore(test_root_store()),
+            Some(crate::tls::parse_spki_pins(&[valid_pin]).expect("valid pin")),
+            None,
+        )
+        .expect("pinned H3 client");
+        let pin_res = ok_pin_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/spki-ok"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("matching SPKI pin over HTTP/3 must succeed");
+        assert_eq!(pin_res.http_version, crate::HttpProtocol::Http3);
+
+        let bad_pin_client = Client::build_full(
+            h3_opts.clone(),
+            CertVerifierSource::CustomRootStore(test_root_store()),
+            Some(crate::tls::parse_spki_pins(&[wrong_pin]).expect("wrong pin")),
+            None,
+        )
+        .expect("wrong-pin H3 client");
+        let pin_err = bad_pin_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/spki-bad"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("mismatched SPKI pin over HTTP/3 must fail");
+        assert!(
+            matches!(pin_err, HttpError::TlsError { .. }),
+            "expected TlsError on H3 SPKI mismatch, got {pin_err:?}"
+        );
+
+        // 3. mTLS over HTTP/3: valid client identity succeeds, missing cert rejected.
+        let mut client_ca_store = RootCertStore::empty();
+        client_ca_store
+            .add(CertificateDer::from_pem_slice(TEST_CLIENT_CA_CERT_PEM).expect("client CA"))
+            .expect("add client CA");
+        let provider = ring_crypto_provider();
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_ca_store),
+            Arc::clone(&provider),
+        )
+        .build()
+        .expect("client verifier");
+        let server_cert =
+            CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM).expect("server cert");
+        let server_key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM).expect("server key");
+        let mtls_server_tls = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(vec![server_cert], server_key)
+            .expect("mTLS QUIC server config");
+
+        let (mtls_port, _, _mtls_server) = spawn_h3_server(mtls_server_tls, 4, Vec::new());
+
+        let mtls_client = Client::build_full(
+            h3_opts.clone(),
+            CertVerifierSource::CustomRootStore(test_root_store()),
+            None,
+            Some(
+                crate::tls::parse_client_identity_pem(TEST_CLIENT_CERT_PEM, TEST_CLIENT_KEY_PEM)
+                    .expect("client identity"),
+            ),
+        )
+        .expect("mTLS H3 client");
+        let mtls_res = mtls_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{mtls_port}/mtls-h3"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("mTLS over HTTP/3 should succeed");
+        assert_eq!(mtls_res.status, 200);
+        assert_eq!(mtls_res.http_version, crate::HttpProtocol::Http3);
+
+        let no_cert_h3 = Client::build_full(
+            h3_opts,
+            CertVerifierSource::CustomRootStore(test_root_store()),
+            None,
+            None,
+        )
+        .expect("no-cert H3 client");
+        let mtls_err = no_cert_h3
+            .send(HttpRequest {
+                url: format!("https://localhost:{mtls_port}/mtls-h3"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("missing client cert over QUIC mTLS must fail");
+        assert!(
+            matches!(mtls_err, HttpError::TlsError { .. }),
+            "expected HttpError::TlsError on QUIC mTLS rejection, got {mtls_err:?}"
+        );
+    }
+
+    #[test]
+    fn alt_svc_header_upgrades_auto_client_from_http2_to_http3() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio_rustls::TlsAcceptor;
+
+        // 1. Start local QUIC HTTP/3 server on an ephemeral UDP port.
+        let (quic_port, _, _h3_server) = spawn_h3_server(test_server_config_owned(), 4, Vec::new());
+
+        // 2. Start local HTTP/2 server advertising `Alt-Svc: h3=":<quic_port>"; ma=60`.
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind H2 listener");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let tcp_port = std_listener.local_addr().expect("addr").port();
+        let acceptor = TlsAcceptor::from(test_alpn_server_config(vec![b"h2".to_vec()]));
+
+        let _h2_server = crate::runtime::shared_runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(tls) = acceptor.accept(tcp).await
+            {
+                let io = TokioIo::new(tls);
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("alt-svc", format!("h3=\":{quic_port}\"; ma=60"))
+                            .body(Full::new(Bytes::from(format!("h2:{path}"))))
+                            .expect("h2 alt-svc resp"),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+
+        let client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                http_version_policy: Some(crate::HttpVersionPolicy::Auto),
+                ..Default::default()
+            },
+        )
+        .expect("Auto client");
+
+        // Request 1 hits H2 and caches `Alt-Svc: h3=":<quic_port>"`.
+        let r1 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{tcp_port}/step1"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("first Auto request should succeed over H2");
+        assert_eq!(r1.http_version, crate::HttpProtocol::Http2);
+        assert_eq!(r1.body, b"h2:/step1");
+
+        // Request 2 on the same origin URL automatically upgrades to HTTP/3 (QUIC).
+        let r2 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{tcp_port}/step2"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("second Auto request should upgrade to HTTP/3 via Alt-Svc");
+        assert_eq!(r2.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(r2.body, b"h3:/step2");
+    }
+
+    #[test]
+    fn http3_preferred_falls_back_to_tcp_http2_when_udp_unreachable() {
+        // TCP-only HTTP/2 server (no UDP socket listening on this port).
+        let (tcp_port, _, _h2_server) =
+            spawn_dual_h2_h1_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 4, 0);
+
+        let client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                connect_timeout_ms: Some(300),
+                http_version_policy: Some(crate::HttpVersionPolicy::Http3Preferred),
+                ..Default::default()
+            },
+        )
+        .expect("Http3Preferred client");
+
+        // First request attempts QUIC briefly (300ms budget), falls back to TCP HTTP/2, and caches UDP cooldown.
+        let r1 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{tcp_port}/fallback-1"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("Http3Preferred must fall back cleanly to TCP HTTP/2");
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.http_version, crate::HttpProtocol::Http2);
+        assert_eq!(r1.body, b"ok:/fallback-1");
+
+        // Second request skips QUIC immediately via the 60s UDP cooldown cache.
+        let started = std::time::Instant::now();
+        let r2 = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{tcp_port}/fallback-2"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("second request should reuse TCP HTTP/2 immediately");
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.http_version, crate::HttpProtocol::Http2);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "cooldown should skip QUIC retry delay, took {:?}",
+            started.elapsed()
         );
     }
 }
