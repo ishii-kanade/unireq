@@ -1,0 +1,127 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "url": "../../unireq-kmp/0.3.0/unireq-kmp-0.3.0.module",
+    "group": "io.github.ishiikanade",
+    "module": "unireq-kmp",
+    "version": "0.3.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.10.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "iosArm64ApiElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp.klib",
+          "url": "unireq-kmp-iosarm64-0.3.0.klib",
+          "size": 45401,
+          "sha512": "f47c9d25a73cf42f6129684bd02d30c3d02c240933cfc8ae10d8f12b7043837ae93464419657a5a1b7568262ee63afc8d11a2e69c4fe704f61b1e2cb090ddc8d",
+          "sha256": "ea2dd8bf0cd90b17b7fcd4dfd267b9b26bdca7bc4c453a7d80ff9cc0dfd903af",
+          "sha1": "7866fcf12c08fdb0b620ef2f0ed364fa51980e01",
+          "md5": "8a01c5c7d842f5a8c93aef7635f906f2"
+        },
+        {
+          "name": "unireq-kmp-cinterop-unireqKmp.klib",
+          "url": "unireq-kmp-iosarm64-0.3.0-cinterop-unireqKmp.klib",
+          "size": 15941585,
+          "sha512": "dfcd90291b982a623ff443d3cd11a748b10fb015f86345b9d1be9b9d4ed68f8caaa7d02d0a166f1ef80d944bdf04271a0be90217d39caf13b4f36bfcebd20c67",
+          "sha256": "cbe952e880212cbc063bf958b8a53c93664acf9abe2f5997b41772f8ad5b2ac3",
+          "sha1": "1bf3b17062de462ff41663aeae2e47fb429d1e9f",
+          "md5": "58da5f220a5f9e662fb2c74548ae60d3"
+        }
+      ]
+    },
+    {
+      "name": "iosArm64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "files": [
+        {
+          "name": "unireq-kmp-iosarm64-0.3.0-sources.jar",
+          "url": "unireq-kmp-iosarm64-0.3.0-sources.jar",
+          "size": 7608,
+          "sha512": "cf702d440ee69f90e489ef65e1bd596b165f82c2e38a87656e65996eba15c61d784a3cd18137ee7ca72dfdfe8b959d6077c2386685884ff0dc6f82d72256b3e4",
+          "sha256": "b4c47fb054a1e2a239674c1a96ff5f9d91c5878b4e5da72a893c647d1b3e5d16",
+          "sha1": "c424684555ae96192b93510c153c03380be9a589",
+          "md5": "606702aff0489a6144cce1cbed3163f6"
+        }
+      ]
+    },
+    {
+      "name": "iosArm64MetadataElements-published",
+      "attributes": {
+        "artifactType": "org.jetbrains.kotlin.klib",
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp-iosarm64-0.3.0-metadata.jar",
+          "url": "unireq-kmp-iosarm64-0.3.0-metadata.jar",
+          "size": 27859,
+          "sha512": "b6aecba299ad41632150e97587af21488fa0914ece29c809a9b147886727c89a0751310d86908a76e8528678f82239c400e35c2bf54b1ff639de01164ccf13a8",
+          "sha256": "a81ac9d1b9b25e062c73a0f859b10fdbf80394460a5f40b9c38a1d438951e061",
+          "sha1": "63ca881bd55334483a8f615d19d1a936016e7a89",
+          "md5": "7c015f213e1fa53653364e280aa47da3"
+        }
+      ]
+    }
+  ]
+}

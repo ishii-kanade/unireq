@@ -1,0 +1,136 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.ishiikanade",
+    "module": "unireq",
+    "version": "0.3.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.10.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "net.java.dev.jna",
+          "module": "jna",
+          "version": {
+            "requires": "5.17.0"
+          },
+          "excludes": [
+            {
+              "group": "*",
+              "module": "*"
+            }
+          ],
+          "thirdPartyCompatibility": {
+            "artifactSelector": {
+              "name": "jna",
+              "type": "aar",
+              "extension": "aar"
+            }
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-0.3.0.aar",
+          "url": "unireq-0.3.0.aar",
+          "size": 6162716,
+          "sha512": "dea8e64b0efec9d533eec2725177173a02a9bf7621284431f2818fbd2c0c645bab31a65cb2e7fe7bd59cdebf5779147b6c11f285a99575ef6e4ad4c9881ef930",
+          "sha256": "3ea145123144df72068104c38051e7754b5bb5e41bb3c4d4abea37255b43fba6",
+          "sha1": "8b8c7c16ece96b104fd7c77dca1793541a391589",
+          "md5": "c03f832b79a43588a9f84366f89afd59"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "net.java.dev.jna",
+          "module": "jna",
+          "version": {
+            "requires": "5.17.0"
+          },
+          "excludes": [
+            {
+              "group": "*",
+              "module": "*"
+            }
+          ],
+          "thirdPartyCompatibility": {
+            "artifactSelector": {
+              "name": "jna",
+              "type": "aar",
+              "extension": "aar"
+            }
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-0.3.0.aar",
+          "url": "unireq-0.3.0.aar",
+          "size": 6162716,
+          "sha512": "dea8e64b0efec9d533eec2725177173a02a9bf7621284431f2818fbd2c0c645bab31a65cb2e7fe7bd59cdebf5779147b6c11f285a99575ef6e4ad4c9881ef930",
+          "sha256": "3ea145123144df72068104c38051e7754b5bb5e41bb3c4d4abea37255b43fba6",
+          "sha1": "8b8c7c16ece96b104fd7c77dca1793541a391589",
+          "md5": "c03f832b79a43588a9f84366f89afd59"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "unireq-0.3.0-sources.jar",
+          "url": "unireq-0.3.0-sources.jar",
+          "size": 23421,
+          "sha512": "5f0fe026d4e7b0523620851af0c82acd899925ab399ac4e04ec3f5c2075168ae78ba26505ed8283cec06b8a6ceb3128d9f5782441ad63c309a1b356f47d1041f",
+          "sha256": "ea7b856483f1c93b8526ca3f8c887141d32bb7b6fb689dbc11efb9009c98313e",
+          "sha1": "11b4c164a759fa2554a263fbbabeacb6694336e9",
+          "md5": "c3344e93b8d28d4fab2033955b77c45d"
+        }
+      ]
+    }
+  ]
+}

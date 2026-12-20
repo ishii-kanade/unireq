@@ -1,0 +1,163 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "url": "../../unireq-kmp/0.3.0/unireq-kmp-0.3.0.module",
+    "group": "io.github.ishiikanade",
+    "module": "unireq-kmp",
+    "version": "0.3.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.10.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "dependencies": [
+        {
+          "group": "io.github.ishiikanade",
+          "module": "unireq",
+          "version": {
+            "requires": "0.3.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp-release.aar",
+          "url": "unireq-kmp-android-0.3.0.aar",
+          "size": 32481,
+          "sha512": "d6f5b3022ce6035b31f2a2347b29244eb3bb1ba916ee2bf7abfdb4959ba35d6dda0dc3cf5844c78a3f21b05f469d851dd8b19348ad4b44d8d595f7a45fb81e8f",
+          "sha256": "6a753dafeb59b23c3cbef3d091e34b178d80fbe3f05df68f6b6ee0e5f56de60d",
+          "sha1": "ad1384499488eb10fe1aa99527caa5628dc500e6",
+          "md5": "bc6e2e304e11554fc03839d952b1078e"
+        }
+      ]
+    },
+    {
+      "name": "releaseRuntimeElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "dependencies": [
+        {
+          "group": "io.github.ishiikanade",
+          "module": "unireq",
+          "version": {
+            "requires": "0.3.0"
+          },
+          "excludes": [
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-common"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-test-common"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-test-annotations-common"
+            }
+          ]
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          },
+          "excludes": [
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-common"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-test-common"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-test-annotations-common"
+            }
+          ]
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.9.0"
+          },
+          "excludes": [
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-common"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-test-common"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-test-annotations-common"
+            }
+          ]
+        }
+      ],
+      "files": [
+        {
+          "name": "unireq-kmp-release.aar",
+          "url": "unireq-kmp-android-0.3.0.aar",
+          "size": 32481,
+          "sha512": "d6f5b3022ce6035b31f2a2347b29244eb3bb1ba916ee2bf7abfdb4959ba35d6dda0dc3cf5844c78a3f21b05f469d851dd8b19348ad4b44d8d595f7a45fb81e8f",
+          "sha256": "6a753dafeb59b23c3cbef3d091e34b178d80fbe3f05df68f6b6ee0e5f56de60d",
+          "sha1": "ad1384499488eb10fe1aa99527caa5628dc500e6",
+          "md5": "bc6e2e304e11554fc03839d952b1078e"
+        }
+      ]
+    },
+    {
+      "name": "releaseSourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "files": [
+        {
+          "name": "unireq-kmp-android-0.3.0-sources.jar",
+          "url": "unireq-kmp-android-0.3.0-sources.jar",
+          "size": 5835,
+          "sha512": "53bd62e5709251d03c903a1bd1965b2f52b6d72f46a5d504ec199ae012c8ccbe183ec757a0a5dcbbfb1376e2c9bb7f9ffe9529a666a6816c73b95eb950ecda58",
+          "sha256": "0dddfbcd8e400e2cd766e99e9b767b03467730b6ab42be44a05e0d9073932a63",
+          "sha1": "54e73103da63d2eaa1831a86add654c90c797a62",
+          "md5": "142f6e6c3cd64322bbc30786279aa55c"
+        }
+      ]
+    }
+  ]
+}
