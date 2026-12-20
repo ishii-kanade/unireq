@@ -630,17 +630,18 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
- * Cooperative cancellation token for synchronous in-flight HTTPS requests.
+ * Cooperative cancellation token for in-flight HTTPS requests.
  *
  * Designed to bridge Swift `withTaskCancellationHandler` and Kotlin
- * `suspendCancellableCoroutine` / `invokeOnCancellation` without introducing
- * an async runtime (`tokio`). Calling `cancel()` immediately shuts down any
- * underlying active TCP socket so the blocked worker thread exits promptly.
+ * `suspendCancellableCoroutine` / `invokeOnCancellation`. Calling `cancel()`
+ * immediately wakes the awaited Tokio future and drops the active HTTP/1.1,
+ * HTTP/2 (`RST_STREAM`), or HTTP/3 (`STOP_SENDING`) stream without disturbing
+ * sibling multiplexed requests on the same connection.
  */
 public protocol CancellationTokenProtocol: AnyObject, Sendable {
     
     /**
-     * Signals cancellation and shuts down any active socket bound to this token.
+     * Signals cancellation to any in-flight request bound to this token.
      */
     func cancel() 
     
@@ -651,12 +652,13 @@ public protocol CancellationTokenProtocol: AnyObject, Sendable {
     
 }
 /**
- * Cooperative cancellation token for synchronous in-flight HTTPS requests.
+ * Cooperative cancellation token for in-flight HTTPS requests.
  *
  * Designed to bridge Swift `withTaskCancellationHandler` and Kotlin
- * `suspendCancellableCoroutine` / `invokeOnCancellation` without introducing
- * an async runtime (`tokio`). Calling `cancel()` immediately shuts down any
- * underlying active TCP socket so the blocked worker thread exits promptly.
+ * `suspendCancellableCoroutine` / `invokeOnCancellation`. Calling `cancel()`
+ * immediately wakes the awaited Tokio future and drops the active HTTP/1.1,
+ * HTTP/2 (`RST_STREAM`), or HTTP/3 (`STOP_SENDING`) stream without disturbing
+ * sibling multiplexed requests on the same connection.
  */
 open class CancellationToken: CancellationTokenProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -723,7 +725,7 @@ public convenience init() {
 
     
     /**
-     * Signals cancellation and shuts down any active socket bound to this token.
+     * Signals cancellation to any in-flight request bound to this token.
      */
 open func cancel()  {try! rustCall() {
         uniffiCallStatus in
@@ -796,10 +798,12 @@ public func FfiConverterTypeCancellationToken_lift(_ handle: UInt64) throws -> C
 
 
 /**
- * Synchronous, connection-pooled HTTPS client enforcing TLS 1.3.
+ * Connection-pooled, multiplexed HTTPS client enforcing TLS 1.3 across HTTP/1.1,
+ * HTTP/2, and HTTP/3 (QUIC).
  *
  * Designed to be called from background threads/dispatchers on mobile platforms
- * (e.g. `Dispatchers.IO` on Android, `Task.detached` / actor executor on iOS).
+ * (e.g. `Dispatchers.IO` on Android, `Task.detached` / actor executor on iOS)
+ * while multiplexing concurrent requests internally on a shared Tokio runtime.
  */
 public protocol ClientProtocol: AnyObject, Sendable {
     
@@ -815,12 +819,12 @@ public protocol ClientProtocol: AnyObject, Sendable {
     func downloadToFile(request: HttpRequest, destinationPath: String, progress: TransferProgress?) throws  -> DownloadResult
     
     /**
-     * Executes an HTTPS request synchronously over TLS 1.3 and returns the raw response.
+     * Executes an HTTPS request over TLS 1.3 and returns the raw response.
      */
     func send(request: HttpRequest) throws  -> HttpResponse
     
     /**
-     * Executes an HTTPS request synchronously over TLS 1.3 with cooperative cancellation.
+     * Executes an HTTPS request over TLS 1.3 with cooperative cancellation.
      */
     func sendCancellable(request: HttpRequest, token: CancellationToken) throws  -> HttpResponse
     
@@ -832,10 +836,12 @@ public protocol ClientProtocol: AnyObject, Sendable {
     
 }
 /**
- * Synchronous, connection-pooled HTTPS client enforcing TLS 1.3.
+ * Connection-pooled, multiplexed HTTPS client enforcing TLS 1.3 across HTTP/1.1,
+ * HTTP/2, and HTTP/3 (QUIC).
  *
  * Designed to be called from background threads/dispatchers on mobile platforms
- * (e.g. `Dispatchers.IO` on Android, `Task.detached` / actor executor on iOS).
+ * (e.g. `Dispatchers.IO` on Android, `Task.detached` / actor executor on iOS)
+ * while multiplexing concurrent requests internally on a shared Tokio runtime.
  */
 open class Client: ClientProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -1053,7 +1059,7 @@ open func downloadToFile(request: HttpRequest, destinationPath: String, progress
 }
     
     /**
-     * Executes an HTTPS request synchronously over TLS 1.3 and returns the raw response.
+     * Executes an HTTPS request over TLS 1.3 and returns the raw response.
      */
 open func send(request: HttpRequest)throws  -> HttpResponse  {
     return try  FfiConverterTypeHttpResponse_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
@@ -1066,7 +1072,7 @@ open func send(request: HttpRequest)throws  -> HttpResponse  {
 }
     
     /**
-     * Executes an HTTPS request synchronously over TLS 1.3 with cooperative cancellation.
+     * Executes an HTTPS request over TLS 1.3 with cooperative cancellation.
      */
 open func sendCancellable(request: HttpRequest, token: CancellationToken)throws  -> HttpResponse  {
     return try  FfiConverterTypeHttpResponse_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
@@ -1155,11 +1161,11 @@ public struct ClientOptions: Equatable, Hashable {
      */
     public var timeoutMs: UInt64?
     /**
-     * TCP/TLS connect timeout in milliseconds.
+     * TCP/QUIC connect timeout in milliseconds.
      */
     public var connectTimeoutMs: UInt64?
     /**
-     * Per-read socket timeout in milliseconds.
+     * Per-read frame/chunk timeout in milliseconds.
      */
     public var readTimeoutMs: UInt64?
     /**
@@ -1174,6 +1180,10 @@ public struct ClientOptions: Equatable, Hashable {
      * Optional default `User-Agent` header value.
      */
     public var userAgent: String?
+    /**
+     * Protocol negotiation & fallback policy (defaults to `HttpVersionPolicy::Auto`).
+     */
+    public var httpVersionPolicy: HttpVersionPolicy?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -1182,10 +1192,10 @@ public struct ClientOptions: Equatable, Hashable {
          * Total per-request timeout budget in milliseconds (defaults to 30,000 ms).
          */timeoutMs: UInt64? = nil, 
         /**
-         * TCP/TLS connect timeout in milliseconds.
+         * TCP/QUIC connect timeout in milliseconds.
          */connectTimeoutMs: UInt64? = nil, 
         /**
-         * Per-read socket timeout in milliseconds.
+         * Per-read frame/chunk timeout in milliseconds.
          */readTimeoutMs: UInt64? = nil, 
         /**
          * Maximum number of HTTPS redirects to follow (defaults to 10; `0` disables redirects).
@@ -1195,13 +1205,17 @@ public struct ClientOptions: Equatable, Hashable {
          */maxResponseBodyBytes: UInt64? = nil, 
         /**
          * Optional default `User-Agent` header value.
-         */userAgent: String? = nil) {
+         */userAgent: String? = nil, 
+        /**
+         * Protocol negotiation & fallback policy (defaults to `HttpVersionPolicy::Auto`).
+         */httpVersionPolicy: HttpVersionPolicy? = nil) {
         self.timeoutMs = timeoutMs
         self.connectTimeoutMs = connectTimeoutMs
         self.readTimeoutMs = readTimeoutMs
         self.maxRedirects = maxRedirects
         self.maxResponseBodyBytes = maxResponseBodyBytes
         self.userAgent = userAgent
+        self.httpVersionPolicy = httpVersionPolicy
     }
 
     
@@ -1225,7 +1239,8 @@ public struct FfiConverterTypeClientOptions: FfiConverterRustBuffer {
                 readTimeoutMs: FfiConverterOptionUInt64.read(from: &buf), 
                 maxRedirects: FfiConverterOptionUInt32.read(from: &buf), 
                 maxResponseBodyBytes: FfiConverterOptionUInt64.read(from: &buf), 
-                userAgent: FfiConverterOptionString.read(from: &buf)
+                userAgent: FfiConverterOptionString.read(from: &buf), 
+                httpVersionPolicy: FfiConverterOptionTypeHttpVersionPolicy.read(from: &buf)
         )
     }
 
@@ -1236,6 +1251,7 @@ public struct FfiConverterTypeClientOptions: FfiConverterRustBuffer {
         FfiConverterOptionUInt32.write(value.maxRedirects, into: &buf)
         FfiConverterOptionUInt64.write(value.maxResponseBodyBytes, into: &buf)
         FfiConverterOptionString.write(value.userAgent, into: &buf)
+        FfiConverterOptionTypeHttpVersionPolicy.write(value.httpVersionPolicy, into: &buf)
     }
 }
 
@@ -1263,14 +1279,22 @@ public struct DownloadResult: Equatable, Hashable {
     public var headers: [String: String]
     public var headerEntries: [HttpHeader]
     public var bytesWritten: UInt64
+    /**
+     * Negotiated wire HTTP protocol (`Http11`, `Http2`, or `Http3`).
+     */
+    public var httpVersion: HttpProtocol
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(status: UInt16, headers: [String: String], headerEntries: [HttpHeader], bytesWritten: UInt64) {
+    public init(status: UInt16, headers: [String: String], headerEntries: [HttpHeader], bytesWritten: UInt64, 
+        /**
+         * Negotiated wire HTTP protocol (`Http11`, `Http2`, or `Http3`).
+         */httpVersion: HttpProtocol) {
         self.status = status
         self.headers = headers
         self.headerEntries = headerEntries
         self.bytesWritten = bytesWritten
+        self.httpVersion = httpVersion
     }
 
     
@@ -1292,7 +1316,8 @@ public struct FfiConverterTypeDownloadResult: FfiConverterRustBuffer {
                 status: FfiConverterUInt16.read(from: &buf), 
                 headers: FfiConverterDictionaryStringString.read(from: &buf), 
                 headerEntries: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
-                bytesWritten: FfiConverterUInt64.read(from: &buf)
+                bytesWritten: FfiConverterUInt64.read(from: &buf), 
+                httpVersion: FfiConverterTypeHttpProtocol.read(from: &buf)
         )
     }
 
@@ -1301,6 +1326,7 @@ public struct FfiConverterTypeDownloadResult: FfiConverterRustBuffer {
         FfiConverterDictionaryStringString.write(value.headers, into: &buf)
         FfiConverterSequenceTypeHttpHeader.write(value.headerEntries, into: &buf)
         FfiConverterUInt64.write(value.bytesWritten, into: &buf)
+        FfiConverterTypeHttpProtocol.write(value.httpVersion, into: &buf)
     }
 }
 
@@ -1463,6 +1489,10 @@ public struct HttpResponse: Equatable, Hashable {
      */
     public var headerEntries: [HttpHeader]
     public var body: Data
+    /**
+     * Negotiated wire HTTP protocol (`Http11`, `Http2`, or `Http3`).
+     */
+    public var httpVersion: HttpProtocol
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -1472,11 +1502,15 @@ public struct HttpResponse: Equatable, Hashable {
          */headers: [String: String], 
         /**
          * Raw response header entries in wire order, preserving repeated headers like `Set-Cookie`.
-         */headerEntries: [HttpHeader], body: Data) {
+         */headerEntries: [HttpHeader], body: Data, 
+        /**
+         * Negotiated wire HTTP protocol (`Http11`, `Http2`, or `Http3`).
+         */httpVersion: HttpProtocol) {
         self.status = status
         self.headers = headers
         self.headerEntries = headerEntries
         self.body = body
+        self.httpVersion = httpVersion
     }
 
     
@@ -1498,7 +1532,8 @@ public struct FfiConverterTypeHttpResponse: FfiConverterRustBuffer {
                 status: FfiConverterUInt16.read(from: &buf), 
                 headers: FfiConverterDictionaryStringString.read(from: &buf), 
                 headerEntries: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
-                body: FfiConverterData.read(from: &buf)
+                body: FfiConverterData.read(from: &buf), 
+                httpVersion: FfiConverterTypeHttpProtocol.read(from: &buf)
         )
     }
 
@@ -1507,6 +1542,7 @@ public struct FfiConverterTypeHttpResponse: FfiConverterRustBuffer {
         FfiConverterDictionaryStringString.write(value.headers, into: &buf)
         FfiConverterSequenceTypeHttpHeader.write(value.headerEntries, into: &buf)
         FfiConverterData.write(value.body, into: &buf)
+        FfiConverterTypeHttpProtocol.write(value.httpVersion, into: &buf)
     }
 }
 
@@ -1805,6 +1841,189 @@ public func FfiConverterTypeHttpMethod_lift(_ buf: RustBuffer) throws -> HttpMet
 
 
 
+/**
+ * Wire HTTP protocol version negotiated for a response.
+ */
+
+public enum HttpProtocol: Equatable, Hashable {
+    
+    case http11
+    case http2
+    case http3
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension HttpProtocol: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHttpProtocol: FfiConverterRustBuffer {
+    typealias SwiftType = HttpProtocol
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HttpProtocol {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .http11
+        
+        case 2: return .http2
+        
+        case 3: return .http3
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: HttpProtocol, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .http11:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .http2:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .http3:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHttpProtocol_lift(_ buf: RustBuffer) throws -> HttpProtocol {
+    return try FfiConverterTypeHttpProtocol.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHttpProtocol_lower(_ value: HttpProtocol) -> RustBuffer {
+    return FfiConverterTypeHttpProtocol.lower(value)
+}
+
+
+
+/**
+ * Protocol selection and fallback policy for `Client`.
+ */
+
+public enum HttpVersionPolicy: Equatable, Hashable {
+    
+    /**
+     * Default: HTTP/2 + HTTP/1.1 via TLS ALPN, automatically upgrading to HTTP/3 (QUIC)
+     * when advertised via `Alt-Svc`, with automatic fast TCP fallback.
+     */
+    case auto
+    /**
+     * Proactively attempt HTTP/3 (QUIC) first and automatically fall back to TCP
+     * (HTTP/2 or HTTP/1.1) if UDP/QUIC is unreachable or times out.
+     */
+    case http3Preferred
+    /**
+     * Require HTTP/3 (QUIC) exclusively without TCP fallback.
+     */
+    case http3Only
+    /**
+     * Require HTTP/2 over TCP + TLS 1.3 exclusively (ALPN `"h2"`).
+     */
+    case http2Only
+    /**
+     * Require HTTP/1.1 over TCP + TLS 1.3 exclusively.
+     */
+    case http1Only
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension HttpVersionPolicy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHttpVersionPolicy: FfiConverterRustBuffer {
+    typealias SwiftType = HttpVersionPolicy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HttpVersionPolicy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .auto
+        
+        case 2: return .http3Preferred
+        
+        case 3: return .http3Only
+        
+        case 4: return .http2Only
+        
+        case 5: return .http1Only
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: HttpVersionPolicy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .auto:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .http3Preferred:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .http3Only:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .http2Only:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .http1Only:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHttpVersionPolicy_lift(_ buf: RustBuffer) throws -> HttpVersionPolicy {
+    return try FfiConverterTypeHttpVersionPolicy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHttpVersionPolicy_lower(_ value: HttpVersionPolicy) -> RustBuffer {
+    return FfiConverterTypeHttpVersionPolicy.lower(value)
+}
+
+
+
 
 
 /**
@@ -2045,6 +2264,30 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeHttpVersionPolicy: FfiConverterRustBuffer {
+    typealias SwiftType = HttpVersionPolicy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeHttpVersionPolicy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeHttpVersionPolicy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionCallbackInterfaceTransferProgress: FfiConverterRustBuffer {
     typealias SwiftType = TransferProgress?
 
@@ -2157,7 +2400,7 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_unireq_checksum_method_cancellationtoken_cancel() != 24431) {
+    if (uniffi_unireq_checksum_method_cancellationtoken_cancel() != 48647) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_unireq_checksum_method_cancellationtoken_is_cancelled() != 57254) {
@@ -2169,10 +2412,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_unireq_checksum_method_client_download_to_file() != 28418) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_unireq_checksum_method_client_send() != 34204) {
+    if (uniffi_unireq_checksum_method_client_send() != 9653) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_unireq_checksum_method_client_send_cancellable() != 2933) {
+    if (uniffi_unireq_checksum_method_client_send_cancellable() != 62237) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_unireq_checksum_method_client_upload_from_file() != 43293) {
