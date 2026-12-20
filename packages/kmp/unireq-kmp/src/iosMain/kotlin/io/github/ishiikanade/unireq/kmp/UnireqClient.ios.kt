@@ -178,7 +178,9 @@ actual class UnireqClient internal constructor(
                         cReq.ptr,
                         idleTimeoutMs ?: -1L,
                         token,
-                        staticCFunction(::onKmpSseEventBridge),
+                        staticCFunction { userData: COpaquePointer?, evtPtr: CPointer<UnireqKmpSseEvent>? ->
+                            onKmpSseEventBridge(userData, evtPtr)
+                        },
                         bridgeRef.asCPointer(),
                     )
                 } finally {

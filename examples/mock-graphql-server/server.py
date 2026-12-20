@@ -46,32 +46,39 @@ class GraphQlHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _write_chunk(self, data: bytes) -> None:
+        if not data:
+            return
+        self.wfile.write(f"{len(data):x}\r\n".encode("ascii"))
+        self.wfile.write(data)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
     def _send_sse_stream(self) -> None:
-        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
         self.send_header("X-Mock-Tls-Version", self.connection.version() or "unknown")
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
 
         # 1. Keep-alive comment (ignored by WHATWG parser, resets client idle timeout)
-        self.wfile.write(b": keep-alive\r\n\r\n")
-        self.wfile.flush()
+        self._write_chunk(b": keep-alive\r\n\r\n")
 
-        # 2. Split multi-byte Japanese & 4-byte emoji UTF-8 across two separate TLS records
+        # 2. Split multi-byte Japanese & 4-byte emoji UTF-8 across two separate chunked TLS records
         full_evt = "event: delta\r\nid: sse-1\r\nretry: 1500\r\ndata: こんにちは🚀unireq\r\n\r\n".encode("utf-8")
         split_idx = len(b"event: delta\r\nid: sse-1\r\nretry: 1500\r\ndata: ") + 2
-        self.wfile.write(full_evt[:split_idx])
-        self.wfile.flush()
+        self._write_chunk(full_evt[:split_idx])
         time.sleep(0.02)
-        self.wfile.write(full_evt[split_idx:])
-        self.wfile.flush()
+        self._write_chunk(full_evt[split_idx:])
 
         # 3. Multi-line data event + terminal done event
-        self.wfile.write(b"data: line-1\ndata: line-2\n\n")
-        self.wfile.flush()
-        self.wfile.write(b"event: done\ndata: [DONE]\n\n")
+        self._write_chunk(b"data: line-1\ndata: line-2\n\n")
+        self._write_chunk(b"event: done\ndata: [DONE]\n\n")
+
+        # 4. Standard RFC 9112 terminal zero-length chunk so HTTP/1.1 ends cleanly without EOF
+        self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
     def do_GET(self) -> None:  # noqa: N802
