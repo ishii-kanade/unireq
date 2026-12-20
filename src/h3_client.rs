@@ -234,64 +234,94 @@ impl H3Transport {
             });
         }
 
-        let mut last_err: Option<HttpError> = None;
-        let mut established: Option<quinn::Connection> = None;
-
-        for remote_addr in addrs {
-            let endpoint = match self.get_or_init_endpoint(remote_addr.is_ipv6()) {
-                Ok(ep) => ep,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
+        // Interleave IPv6 and IPv4 addresses (Happy Eyeballs, RFC 8305) so an unreachable
+        // address family (e.g. `[::1]` on Linux when a peer only listens on `127.0.0.1`)
+        // never starves the reachable address family during the QUIC handshake budget.
+        let mut v6_addrs = Vec::new();
+        let mut v4_addrs = Vec::new();
+        for addr in addrs {
+            if addr.is_ipv6() {
+                if !v6_addrs.contains(&addr) {
+                    v6_addrs.push(addr);
                 }
-            };
-
-            let connecting = match endpoint.connect_with(
-                self.quic_client_cfg.clone(),
-                remote_addr,
-                sni_bare,
-            ) {
-                Ok(c) => c,
-                Err(err) => {
-                    let mapped = map_quinn_connect_error(err);
-                    if matches!(mapped, HttpError::TlsError { .. }) {
-                        return Err(mapped);
-                    }
-                    last_err = Some(mapped);
-                    continue;
-                }
-            };
-
-            match race_with_deadline_and_cancel(
-                async { connecting.await.map_err(map_quinn_connection_error) },
-                connect_deadline,
-                token,
-                "request cancelled during QUIC handshake",
-            )
-            .await
-            {
-                Ok(conn) => {
-                    established = Some(conn);
-                    break;
-                }
-                Err(err) => {
-                    // Never retry other addresses or fall back on TLS / cert / cancel failures.
-                    if matches!(err, HttpError::TlsError { .. } | HttpError::Cancelled { .. }) {
-                        return Err(err);
-                    }
-                    last_err = Some(err);
-                }
+            } else if !v4_addrs.contains(&addr) {
+                v4_addrs.push(addr);
+            }
+        }
+        let mut ordered = Vec::new();
+        let max_pairs = v6_addrs.len().max(v4_addrs.len());
+        for i in 0..max_pairs {
+            if let Some(&a) = v6_addrs.get(i) {
+                ordered.push(a);
+            }
+            if let Some(&a) = v4_addrs.get(i) {
+                ordered.push(a);
+            }
+            if ordered.len() >= 6 {
+                break;
             }
         }
 
-        let quinn_conn = match established {
-            Some(c) => c,
-            None => {
-                return Err(last_err.unwrap_or_else(|| HttpError::NetworkError {
-                    reason: format!("failed to establish QUIC connection to '{host_bare}:{connect_port}'"),
-                }));
-            }
-        };
+        let quinn_conn = race_with_deadline_and_cancel(
+            async {
+                let mut set = tokio::task::JoinSet::new();
+                let mut last_err: Option<HttpError> = None;
+
+                for (idx, remote_addr) in ordered.into_iter().enumerate() {
+                    let endpoint = match self.get_or_init_endpoint(remote_addr.is_ipv6()) {
+                        Ok(ep) => ep,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    let cfg = self.quic_client_cfg.clone();
+                    let sni = sni_bare.to_string();
+                    let stagger_ms = (idx as u64) * 25;
+                    set.spawn(async move {
+                        if stagger_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                        }
+                        let connecting = endpoint
+                            .connect_with(cfg, remote_addr, &sni)
+                            .map_err(map_quinn_connect_error)?;
+                        connecting.await.map_err(map_quinn_connection_error)
+                    });
+                }
+
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(conn)) => {
+                            set.abort_all();
+                            return Ok(conn);
+                        }
+                        Ok(Err(err)) => {
+                            // Never mask TLS / cert / SPKI / mTLS errors behind other addresses.
+                            if matches!(err, HttpError::TlsError { .. }) {
+                                set.abort_all();
+                                return Err(err);
+                            }
+                            last_err = Some(err);
+                        }
+                        Err(join_err) => {
+                            last_err = Some(HttpError::NetworkError {
+                                reason: format!("QUIC connect task failed: {join_err}"),
+                            });
+                        }
+                    }
+                }
+
+                Err(last_err.unwrap_or_else(|| HttpError::NetworkError {
+                    reason: format!(
+                        "failed to establish QUIC connection to '{host_bare}:{connect_port}'"
+                    ),
+                }))
+            },
+            connect_deadline,
+            token,
+            "request cancelled during QUIC handshake",
+        )
+        .await?;
 
         let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn.clone());
         let (mut driver, send_request) = race_with_deadline_and_cancel(
