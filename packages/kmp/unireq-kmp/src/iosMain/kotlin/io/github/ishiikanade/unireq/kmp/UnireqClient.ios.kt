@@ -111,6 +111,7 @@ actual class UnireqClient internal constructor(
                     headers = headerMap,
                     headerEntries = entries,
                     body = body,
+                    httpVersion = protocolFromCode(resp.http_version),
                 )
             } finally {
                 unireq_kmp_response_free(respPtr)
@@ -237,6 +238,7 @@ private fun createHandle(
             cfg.client_cert_pem_len = certLen
             cfg.client_key_pem_ptr = keyPtr
             cfg.client_key_pem_len = keyLen
+            cfg.http_version_policy = (options.httpVersionPolicy ?: HttpVersionPolicy.AUTO).toCode()
 
             unireq_kmp_client_create(cfg.ptr)
         } finally {
@@ -287,6 +289,20 @@ private fun HttpMethod.toCode(): UByte = when (this) {
     HttpMethod.PATCH -> 4u
     HttpMethod.HEAD -> 5u
     HttpMethod.OPTIONS -> 6u
+}
+
+private fun HttpVersionPolicy.toCode(): UByte = when (this) {
+    HttpVersionPolicy.AUTO -> 0u
+    HttpVersionPolicy.HTTP_3_PREFERRED -> 1u
+    HttpVersionPolicy.HTTP_3_ONLY -> 2u
+    HttpVersionPolicy.HTTP_2_ONLY -> 3u
+    HttpVersionPolicy.HTTP_1_ONLY -> 4u
+}
+
+private fun protocolFromCode(code: UByte): HttpProtocol = when (code.toInt()) {
+    1 -> HttpProtocol.HTTP_2
+    2 -> HttpProtocol.HTTP_3
+    else -> HttpProtocol.HTTP_1_1
 }
 
 private fun mapError(kind: UByte, limitBytes: Long, reason: String): UnireqException = when (kind.toInt()) {

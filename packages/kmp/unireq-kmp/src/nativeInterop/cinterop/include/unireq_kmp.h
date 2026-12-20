@@ -29,6 +29,7 @@ typedef struct {
     size_t client_cert_pem_len;
     const uint8_t *client_key_pem_ptr;
     size_t client_key_pem_len;
+    uint8_t http_version_policy;
 } UnireqKmpClientConfig;
 
 typedef struct {
@@ -60,6 +61,7 @@ typedef struct {
     size_t body_len;
     uint8_t *error_reason_ptr;
     size_t error_reason_len;
+    uint8_t http_version;
 } UnireqKmpResponse;
 
 UnireqKmpClientResult *unireq_kmp_client_create(const UnireqKmpClientConfig *config);
