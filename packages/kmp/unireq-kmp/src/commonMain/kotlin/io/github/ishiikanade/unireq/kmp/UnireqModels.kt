@@ -33,6 +33,14 @@ data class HttpHeader(
     val value: String,
 )
 
+/** Single parsed WHATWG Server-Sent Event (`text/event-stream`). */
+data class SseEvent(
+    val event: String,
+    val data: String,
+    val id: String? = null,
+    val retryMs: Long? = null,
+)
+
 /** Outgoing HTTPS request transferred as raw bytes across the native Rust core. */
 data class HttpRequest(
     val url: String,

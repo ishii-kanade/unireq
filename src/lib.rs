@@ -3,6 +3,7 @@ mod client;
 mod h3_client;
 mod kmp_ffi;
 mod runtime;
+mod sse;
 mod tls;
 mod types;
 
@@ -10,7 +11,7 @@ pub use cancel::CancellationToken;
 pub use client::{Client, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_TIMEOUT_MS};
 pub use types::{
     ClientOptions, DownloadResult, HttpError, HttpHeader, HttpMethod, HttpProtocol, HttpRequest,
-    HttpResponse, HttpVersionPolicy, TransferProgress,
+    HttpResponse, HttpVersionPolicy, SseEvent, SseListener, SseStreamResult, TransferProgress,
 };
 
 uniffi::setup_scaffolding!();
@@ -2202,5 +2203,383 @@ rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN99MZRKxtO0ZGt\n\
             "cooldown should skip QUIC retry delay, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn sse_streams_over_http2_and_http3_resets_idle_timeout_and_early_stop_preserves_connection() {
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+
+        use bytes::Bytes;
+        use http_body::{Body, Frame};
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio_rustls::TlsAcceptor;
+
+        struct TestChannelBody(tokio::sync::mpsc::Receiver<Frame<Bytes>>);
+        impl Body for TestChannelBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                self.0.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+
+        struct CollectingSseListener {
+            events: Arc<Mutex<Vec<crate::SseEvent>>>,
+            stop_after: usize,
+            opened_proto: Arc<Mutex<Option<crate::HttpProtocol>>>,
+        }
+
+        impl crate::SseListener for CollectingSseListener {
+            fn on_open(
+                &self,
+                _status: u16,
+                _headers: HashMap<String, String>,
+                http_version: crate::HttpProtocol,
+            ) {
+                *self.opened_proto.lock().unwrap() = Some(http_version);
+            }
+
+            fn on_event(&self, event: crate::SseEvent) -> bool {
+                let mut guard = self.events.lock().unwrap();
+                guard.push(event);
+                guard.len() < self.stop_after
+            }
+        }
+
+        // Build deliberate split-byte UTF-8 SSE chunks ("こんにちは🚀" split mid-codepoint).
+        let utf8_line = "event: delta\nid: id-1\ndata: こんにちは🚀\n\n".as_bytes();
+        let split_at = "event: delta\nid: id-1\ndata: ".len() + 2; // middle of 'こ' (3-byte UTF-8)
+        let part_a = Bytes::copy_from_slice(&utf8_line[..split_at]);
+        let part_b = Bytes::copy_from_slice(&utf8_line[split_at..]);
+
+        // --- Part 1: HTTP/2 SSE + idle timeout reset via heartbeat + early stop preserves single TCP conn ---
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind H2 SSE listener");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let h2_port = std_listener.local_addr().expect("addr").port();
+        let h2_accepted = Arc::new(AtomicUsize::new(0));
+        let h2_accepted_clone = Arc::clone(&h2_accepted);
+        let acceptor = TlsAcceptor::from(test_alpn_server_config(vec![b"h2".to_vec()]));
+
+        let pa = part_a.clone();
+        let pb = part_b.clone();
+        let _h2_server = crate::runtime::shared_runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+            for _ in 0..4 {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                h2_accepted_clone.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let pa_c = pa.clone();
+                let pb_c = pb.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let pa_r = pa_c.clone();
+                        let pb_r = pb_c.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let (tx, rx) = tokio::sync::mpsc::channel::<Frame<Bytes>>(8);
+                            if path == "/sse" {
+                                tokio::spawn(async move {
+                                    // Send keep-alive heartbeats every 90ms (exceeds 200ms total, stays under 200ms idle!)
+                                    let _ = tx.send(Frame::data(Bytes::from_static(b": keep-alive\n\n"))).await;
+                                    tokio::time::sleep(Duration::from_millis(90)).await;
+                                    let _ = tx.send(Frame::data(pa_r)).await;
+                                    tokio::time::sleep(Duration::from_millis(90)).await;
+                                    let _ = tx.send(Frame::data(pb_r)).await;
+                                    tokio::time::sleep(Duration::from_millis(90)).await;
+                                    let _ = tx
+                                        .send(Frame::data(Bytes::from_static(
+                                            b"data: second\n\n",
+                                        )))
+                                        .await;
+                                    // Keep stream open with more data so early stop triggers RST_STREAM
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    let _ = tx
+                                        .send(Frame::data(Bytes::from_static(
+                                            b"data: third-never-consumed\n\n",
+                                        )))
+                                        .await;
+                                });
+                            } else {
+                                let _ = tx
+                                    .send(Frame::data(Bytes::from_static(b"after-sse-ok")))
+                                    .await;
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/event-stream")
+                                    .body(TestChannelBody(rx))
+                                    .expect("h2 sse resp"),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let h2_client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                http_version_policy: Some(crate::HttpVersionPolicy::Http2Only),
+                ..Default::default()
+            },
+        )
+        .expect("H2 client");
+
+        let h2_events = Arc::new(Mutex::new(Vec::new()));
+        let h2_opened = Arc::new(Mutex::new(None));
+        let h2_res = h2_client
+            .stream_sse_events(
+                HttpRequest {
+                    url: format!("https://localhost:{h2_port}/sse"),
+                    method: HttpMethod::Post,
+                    headers: HashMap::new(),
+                    body: Some(b"{\"prompt\":\"hi\"}".to_vec()),
+                    timeout_ms: Some(2_000),
+                },
+                Box::new(CollectingSseListener {
+                    events: Arc::clone(&h2_events),
+                    stop_after: 2,
+                    opened_proto: Arc::clone(&h2_opened),
+                }),
+                Some(200),
+                None,
+            )
+            .expect("H2 SSE should succeed with heartbeat idle resets and early stop");
+
+        assert_eq!(h2_res.status, 200);
+        assert_eq!(h2_res.http_version, crate::HttpProtocol::Http2);
+        assert_eq!(h2_res.events_delivered, 2);
+        assert_eq!(*h2_opened.lock().unwrap(), Some(crate::HttpProtocol::Http2));
+        {
+            let evs = h2_events.lock().unwrap();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[0].event, "delta");
+            assert_eq!(evs[0].data, "こんにちは🚀");
+            assert_eq!(evs[0].id.as_deref(), Some("id-1"));
+            assert_eq!(evs[1].event, "message");
+            assert_eq!(evs[1].data, "second");
+            assert_eq!(evs[1].id.as_deref(), Some("id-1"));
+        }
+
+        // Subsequent request MUST reuse the exact same HTTP/2 TLS 1.3 connection (accepted == 1)!
+        let follow_h2 = h2_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{h2_port}/after"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("follow-up H2 GET must reuse connection after SSE early stop");
+        assert_eq!(follow_h2.body, b"after-sse-ok");
+        assert_eq!(h2_accepted.load(Ordering::SeqCst), 1);
+
+        // --- Part 2: HTTP/3 (QUIC) SSE + early stop preserves single QUIC connection ---
+        let mut h3_tls = test_server_config_owned();
+        h3_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(h3_tls))
+            .expect("h3 server crypto");
+        let quinn_srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let h3_accepted = Arc::new(AtomicUsize::new(0));
+        let h3_accepted_clone = Arc::clone(&h3_accepted);
+        let (h3_port_tx, h3_port_rx) = std::sync::mpsc::channel();
+
+        let _h3_server = crate::runtime::shared_runtime().spawn(async move {
+            let ep = quinn::Endpoint::server(
+                quinn_srv_cfg,
+                "127.0.0.1:0".parse().expect("loopback"),
+            )
+            .expect("bind H3 SSE server");
+            let _ = h3_port_tx.send(ep.local_addr().expect("addr").port());
+
+            for _ in 0..4 {
+                let Some(incoming) = ep.accept().await else {
+                    break;
+                };
+                let accepted_inner = Arc::clone(&h3_accepted_clone);
+                let pa_c = part_a.clone();
+                let pb_c = part_b.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    accepted_inner.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let pa_r = pa_c.clone();
+                        let pb_r = pb_c.clone();
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let path = req.uri().path().to_string();
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(())
+                                .expect("h3 resp");
+                            if stream.send_response(resp).await.is_err() {
+                                return;
+                            }
+                            if path == "/sse" {
+                                let _ = stream.send_data(Bytes::from_static(b": hb\n\n")).await;
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                let _ = stream.send_data(pa_r).await;
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                let _ = stream.send_data(pb_r).await;
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                let _ = stream
+                                    .send_data(Bytes::from_static(b"data: h3-second\n\n"))
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                let _ = stream
+                                    .send_data(Bytes::from_static(b"data: h3-third\n\n"))
+                                    .await;
+                            } else {
+                                let _ = stream.send_data(Bytes::from_static(b"h3-after-sse")).await;
+                            }
+                            let _ = stream.finish().await;
+                        });
+                    }
+                });
+            }
+        });
+
+        let h3_port = h3_port_rx.recv_timeout(Duration::from_secs(5)).expect("h3 port");
+        let h3_client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                http_version_policy: Some(crate::HttpVersionPolicy::Http3Only),
+                ..Default::default()
+            },
+        )
+        .expect("H3 client");
+
+        let h3_events = Arc::new(Mutex::new(Vec::new()));
+        let h3_opened = Arc::new(Mutex::new(None));
+        let h3_res = h3_client
+            .stream_sse_events(
+                HttpRequest {
+                    url: format!("https://localhost:{h3_port}/sse"),
+                    method: HttpMethod::Get,
+                    headers: HashMap::new(),
+                    body: None,
+                    timeout_ms: Some(2_000),
+                },
+                Box::new(CollectingSseListener {
+                    events: Arc::clone(&h3_events),
+                    stop_after: 2,
+                    opened_proto: Arc::clone(&h3_opened),
+                }),
+                Some(200),
+                None,
+            )
+            .expect("H3 SSE should succeed");
+
+        assert_eq!(h3_res.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(h3_res.events_delivered, 2);
+        {
+            let evs = h3_events.lock().unwrap();
+            assert_eq!(evs[0].data, "こんにちは🚀");
+            assert_eq!(evs[1].data, "h3-second");
+        }
+
+        let follow_h3 = h3_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{h3_port}/after"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("follow-up H3 GET must reuse QUIC connection after SSE early stop");
+        assert_eq!(follow_h3.http_version, crate::HttpProtocol::Http3);
+        assert_eq!(follow_h3.body, b"h3-after-sse");
+        assert_eq!(h3_accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn sse_non_2xx_response_preserves_status_and_error_body() {
+        struct NoopSseListener;
+        impl crate::SseListener for NoopSseListener {
+            fn on_open(
+                &self,
+                _status: u16,
+                _headers: HashMap<String, String>,
+                _http_version: crate::HttpProtocol,
+            ) {
+            }
+            fn on_event(&self, _event: crate::SseEvent) -> bool {
+                true
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+        let server_cfg = test_server_config();
+
+        let server_handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg).expect("conn");
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut leftover = Vec::new();
+            let req = read_http_request(&mut tls, &mut leftover).expect("read req");
+            assert_eq!(
+                req.headers.get("accept").map(String::as_str),
+                Some("text/event-stream")
+            );
+            write_http_response(
+                &mut tls,
+                401,
+                &[("Content-Type", "application/json")],
+                br#"{"error":"invalid_api_key"}"#,
+            );
+        });
+
+        let client = test_client(5_000);
+        let res = client
+            .stream_sse_events(
+                HttpRequest {
+                    url: format!("https://localhost:{port}/v1/chat"),
+                    method: HttpMethod::Post,
+                    headers: HashMap::new(),
+                    body: Some(b"{}".to_vec()),
+                    timeout_ms: None,
+                },
+                Box::new(NoopSseListener),
+                None,
+                None,
+            )
+            .expect("non-2xx SSE should return SseStreamResult with error body");
+        assert_eq!(res.status, 401);
+        assert_eq!(res.events_delivered, 0);
+        assert_eq!(
+            res.non_sse_body.as_deref(),
+            Some(&br#"{"error":"invalid_api_key"}"#[..])
+        );
+
+        server_handle.join().expect("server panicked");
     }
 }

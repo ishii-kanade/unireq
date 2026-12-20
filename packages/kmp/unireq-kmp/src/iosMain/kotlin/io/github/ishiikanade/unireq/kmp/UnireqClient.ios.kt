@@ -5,6 +5,7 @@ package io.github.ishiikanade.unireq.kmp
 import io.github.ishiikanade.unireq.kmp.cinterop.UnireqKmpClient
 import io.github.ishiikanade.unireq.kmp.cinterop.UnireqKmpClientConfig
 import io.github.ishiikanade.unireq.kmp.cinterop.UnireqKmpRequest
+import io.github.ishiikanade.unireq.kmp.cinterop.UnireqKmpSseEvent
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_cancel_token_cancel
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_cancel_token_free
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_cancel_token_new
@@ -13,23 +14,33 @@ import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_client_default_timeo
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_client_free
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_client_result_free
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_client_send
+import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_client_stream_sse
 import io.github.ishiikanade.unireq.kmp.cinterop.unireq_kmp_response_free
+import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.Pinned
+import kotlinx.cinterop.StableRef
 import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.asStableRef
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.pin
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import platform.posix.memcpy
 import kotlin.concurrent.AtomicReference
@@ -121,6 +132,91 @@ actual class UnireqClient internal constructor(
             unireq_kmp_cancel_token_free(token)
         }
     }
+
+    actual fun streamSse(
+        request: HttpRequest,
+        idleTimeoutMs: Long?,
+    ): Flow<SseEvent> = channelFlow {
+        val clientPtr = requireHandle()
+        val token = unireq_kmp_cancel_token_new()
+            ?: throw UnireqException.Network("failed to allocate cancellation token")
+        val registration = coroutineContext[Job]?.invokeOnCompletion {
+            unireq_kmp_cancel_token_cancel(token)
+        }
+        val bridgeRef = StableRef.create(SseSendBridge(channel))
+
+        try {
+            if (!coroutineContext.isActive) {
+                unireq_kmp_cancel_token_cancel(token)
+                throw CancellationException("Coroutine was cancelled before SSE stream execution")
+            }
+
+            val urlBytes = request.url.encodeToByteArray()
+            val headersBlob = encodeHeadersBlob(request.headers)
+            val bodyBytes = request.body
+
+            val respPtr = memScoped {
+                val cReq = alloc<UnireqKmpRequest>()
+                val pins = mutableListOf<Pinned<ByteArray>>()
+                try {
+                    val (urlPtr, urlLen) = pinBytes(urlBytes, pins)
+                    val (hdrPtr, hdrLen) = pinBytes(headersBlob, pins)
+                    val (bodyPtr, bodyLen) = pinBytes(bodyBytes, pins)
+
+                    cReq.url_ptr = urlPtr
+                    cReq.url_len = urlLen
+                    cReq.method = request.method.toCode()
+                    cReq.headers_blob_ptr = hdrPtr
+                    cReq.headers_blob_len = hdrLen
+                    cReq.body_ptr = bodyPtr
+                    cReq.body_len = bodyLen
+                    cReq.has_body = bodyBytes != null
+                    cReq.timeout_ms = request.timeoutMs ?: -1L
+
+                    unireq_kmp_client_stream_sse(
+                        clientPtr,
+                        cReq.ptr,
+                        idleTimeoutMs ?: -1L,
+                        token,
+                        staticCFunction { userData: COpaquePointer?, evtPtr: CPointer<UnireqKmpSseEvent>? ->
+                            onKmpSseEventBridge(userData, evtPtr)
+                        },
+                        bridgeRef.asCPointer(),
+                    )
+                } finally {
+                    pins.forEach { it.unpin() }
+                }
+            } ?: throw UnireqException.Network("null SSE response from unireq native core")
+
+            try {
+                val resp = respPtr.pointed
+                if (resp.error_kind != 0u.toUByte()) {
+                    if (resp.error_kind == 8u.toUByte() && !coroutineContext.isActive) {
+                        throw CancellationException("SSE stream cancelled")
+                    }
+                    val reason = copyBytes(resp.error_reason_ptr, resp.error_reason_len).decodeToString()
+                    throw mapError(resp.error_kind, resp.limit_bytes.toLong(), reason)
+                }
+
+                val status = resp.status.toInt()
+                if (status !in 200..299) {
+                    val bodyBytesOut = copyBytes(resp.body_ptr, resp.body_len)
+                    val preview = if (bodyBytesOut.isNotEmpty()) {
+                        bodyBytesOut.decodeToString().take(512)
+                    } else {
+                        "empty body"
+                    }
+                    throw UnireqException.Network("SSE HTTP $status: $preview")
+                }
+            } finally {
+                unireq_kmp_response_free(respPtr)
+            }
+        } finally {
+            bridgeRef.dispose()
+            registration?.dispose()
+            unireq_kmp_cancel_token_free(token)
+        }
+    }.flowOn(Dispatchers.IO)
 
     actual override fun close() {
         val prev = handleRef.getAndSet(null)
@@ -255,6 +351,32 @@ private fun createHandle(
         return res.client!!
     } finally {
         unireq_kmp_client_result_free(resultPtr)
+    }
+}
+
+private class SseSendBridge(
+    val channel: SendChannel<SseEvent>,
+)
+
+private fun onKmpSseEventBridge(
+    userData: COpaquePointer?,
+    evtPtr: CPointer<UnireqKmpSseEvent>?,
+): Boolean {
+    if (userData == null || evtPtr == null) return false
+    val bridge = userData.asStableRef<SseSendBridge>().get()
+    val raw = evtPtr.pointed
+    val eventName = copyBytes(raw.event_ptr, raw.event_len).decodeToString()
+    val data = copyBytes(raw.data_ptr, raw.data_len).decodeToString()
+    val id = if (raw.has_id) copyBytes(raw.id_ptr, raw.id_len).decodeToString() else null
+    val retryMs = if (raw.retry_ms >= 0L) raw.retry_ms else null
+    val sseEvent = SseEvent(event = eventName, data = data, id = id, retryMs = retryMs)
+    return try {
+        runBlocking {
+            bridge.channel.send(sseEvent)
+        }
+        true
+    } catch (_: Throwable) {
+        false
     }
 }
 

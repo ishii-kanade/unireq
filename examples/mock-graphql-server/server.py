@@ -7,6 +7,7 @@ import argparse
 import json
 import ssl
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -45,6 +46,41 @@ class GraphQlHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _write_chunk(self, data: bytes) -> None:
+        if not data:
+            return
+        self.wfile.write(f"{len(data):x}\r\n".encode("ascii"))
+        self.wfile.write(data)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
+    def _send_sse_stream(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Mock-Tls-Version", self.connection.version() or "unknown")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        # 1. Keep-alive comment (ignored by WHATWG parser, resets client idle timeout)
+        self._write_chunk(b": keep-alive\r\n\r\n")
+
+        # 2. Split multi-byte Japanese & 4-byte emoji UTF-8 across two separate chunked TLS records
+        full_evt = "event: delta\r\nid: sse-1\r\nretry: 1500\r\ndata: こんにちは🚀unireq\r\n\r\n".encode("utf-8")
+        split_idx = len(b"event: delta\r\nid: sse-1\r\nretry: 1500\r\ndata: ") + 2
+        self._write_chunk(full_evt[:split_idx])
+        time.sleep(0.02)
+        self._write_chunk(full_evt[split_idx:])
+
+        # 3. Multi-line data event + terminal done event
+        self._write_chunk(b"data: line-1\ndata: line-2\n\n")
+        self._write_chunk(b"event: done\ndata: [DONE]\n\n")
+
+        # 4. Standard RFC 9112 terminal zero-length chunk so HTTP/1.1 ends cleanly without EOF
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
             self._send_json(
@@ -55,9 +91,18 @@ class GraphQlHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if self.path == "/sse":
+            self._send_sse_stream()
+            return
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/sse":
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > 0:
+                _ = self.rfile.read(content_length)
+            self._send_sse_stream()
+            return
         if self.path != "/graphql":
             self._send_json(404, {"error": "not found"})
             return

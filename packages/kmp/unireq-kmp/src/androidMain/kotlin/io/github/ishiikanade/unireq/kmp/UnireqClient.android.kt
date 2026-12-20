@@ -3,7 +3,11 @@ package io.github.ishiikanade.unireq.kmp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import uniffi.unireq.CancellationToken
 import uniffi.unireq.Client
@@ -13,6 +17,8 @@ import uniffi.unireq.HttpMethod as UniHttpMethod
 import uniffi.unireq.HttpProtocol as UniHttpProtocol
 import uniffi.unireq.HttpRequest as UniHttpRequest
 import uniffi.unireq.HttpVersionPolicy as UniHttpVersionPolicy
+import uniffi.unireq.SseEvent as UniSseEvent
+import uniffi.unireq.SseListener
 
 actual class UnireqClient internal constructor(
     private val delegate: Client,
@@ -51,6 +57,72 @@ actual class UnireqClient internal constructor(
             token.close()
         }
     }
+
+    actual fun streamSse(
+        request: HttpRequest,
+        idleTimeoutMs: Long?,
+    ): Flow<SseEvent> = channelFlow {
+        val token = CancellationToken()
+        val registration = coroutineContext[Job]?.invokeOnCompletion {
+            token.cancel()
+        }
+        try {
+            if (!coroutineContext.isActive) {
+                token.cancel()
+                throw CancellationException("Coroutine was cancelled before SSE stream execution")
+            }
+
+            val listener = object : SseListener {
+                override fun onOpen(
+                    status: UShort,
+                    headers: Map<String, String>,
+                    httpVersion: UniHttpProtocol,
+                ) {}
+
+                override fun onEvent(event: UniSseEvent): Boolean {
+                    val mapped = SseEvent(
+                        event = event.event,
+                        data = event.data,
+                        id = event.id,
+                        retryMs = event.retryMs?.toLong(),
+                    )
+                    return try {
+                        runBlocking {
+                            send(mapped)
+                        }
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            }
+
+            val result = try {
+                delegate.streamSseEvents(
+                    request = request.toUniFfi(),
+                    listener = listener,
+                    idleTimeoutMs = idleTimeoutMs?.toULong(),
+                    token = token,
+                )
+            } catch (e: HttpException.Cancelled) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("SSE stream cancelled")
+                }
+                throw e.toKmpException()
+            } catch (e: HttpException) {
+                throw e.toKmpException()
+            }
+
+            val status = result.status.toInt()
+            if (status !in 200..299) {
+                val preview = result.nonSseBody?.decodeToString()?.take(512) ?: "empty body"
+                throw UnireqException.Network("SSE HTTP $status: $preview")
+            }
+        } finally {
+            registration?.dispose()
+            token.close()
+        }
+    }.flowOn(Dispatchers.IO)
 
     actual override fun close() {
         delegate.close()
