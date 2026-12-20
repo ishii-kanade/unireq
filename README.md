@@ -5,41 +5,48 @@
 [![SwiftPM](https://img.shields.io/badge/SwiftPM-iOS%2016%2B%20%7C%20macOS%2013%2B-F05138?logo=swift&logoColor=white)](https://github.com/ishii-kanade/unireq/releases)
 [![KMP](https://img.shields.io/badge/KMP-commonMain%20(Android%20%2B%20iOS)-7F52FF?logo=kotlin&logoColor=white)](https://github.com/ishii-kanade/unireq/tree/maven-repo)
 [![Android](https://img.shields.io/badge/Android-API%2026%2B%20%7C%2016KB%20Aligned-3DDC84?logo=android&logoColor=white)](https://github.com/ishii-kanade/unireq/tree/maven-repo)
+[![HTTP/1.1 · HTTP/2 · HTTP/3](https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203%20(QUIC)-0A7EA4)](src/h3_client.rs)
 [![TLS 1.3 Only](https://img.shields.io/badge/TLS-1.3%20Enforced-success)](src/tls.rs)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 **English** | [日本語](README.ja.md)
 
-**An ultra-small, TLS 1.3-only unified synchronous HTTPS client core for iOS (Swift), macOS, Android (Kotlin), and Kotlin Multiplatform (KMP) — built with Rust + UniFFI.**
+**A compact, TLS 1.3-only unified HTTP/1.1, HTTP/2 & HTTP/3 (QUIC) client core for iOS (Swift), macOS, Android (Kotlin), and Kotlin Multiplatform (KMP) — built with Rust + UniFFI.**
 
-> **Why `unireq`?** **Uni**fied **Req**uest (one mobile networking core across iOS & Android) × **Uni**FFI + **u**req.
+> **Why `unireq`?** **Uni**fied **Req**uest — one auditable Rust networking & TLS 1.3 core across iOS, Android, and KMP.
 
 ---
 
 ## Highlights
 
-- **One Unified Networking Core Across iOS, Android & KMP**: Stop maintaining divergent HTTP engines (`OkHttp` on Android vs. `NSURLSession` on iOS) with subtle differences in TLS enforcement, certificate pinning, mTLS, timeouts, redirects, and error classification.
-- **First-Party KMP `commonMain` Artifact (`unireq-kmp`)**: Add a single Gradle dependency in `commonMain` — Android uses the UniFFI AAR (`Dispatchers.IO`), while iOS links precompiled `libunireq.a` directly inside `.klib` via Kotlin/Native `cinterop` with **zero Swift glue code**.
-- **Zero `tokio`, Zero `serde` (~1.35 MiB)**: Rust stays purely synchronous (`ureq` with keep-alive connection pooling) and moves raw bytes (`Vec<u8>` / `Data` / `ByteArray`) across FFI — with cooperative `CancellationToken` socket abort for Swift `Task` and Kotlin Coroutine cancellation, plus 64 KiB file-backed streaming transfers.
+- **HTTP/1.1, HTTP/2 & HTTP/3 (QUIC) in One Unified Mobile Core (~2.33 MiB)**:
+  - **HTTP/2 multiplexing (`hyper` + ALPN `"h2"`)** and **HTTP/3 over QUIC (`quinn` + `h3` + ALPN `"h3"`)** driven internally on a shared lightweight `tokio` reactor while keeping Swift `Task.detached` / Kotlin `Dispatchers.IO` / KMP `suspend` call sites **100% simple and unchanged**.
+  - **RFC 7838 `Alt-Svc` Auto-Upgrade & Fast UDP → TCP Fallback**: `HttpVersionPolicy::Auto` automatically upgrades HTTP/2 origins to HTTP/3 when `Alt-Svc: h3=":port"` is advertised; `HttpVersionPolicy::Http3Preferred` probes QUIC proactively with Happy Eyeballs (IPv6/IPv4) racing and automatically falls back to TCP (HTTP/2 / HTTP/1.1) with a 60-second cooldown when UDP 443 is blocked on corporate/mobile networks.
+  - **Identical Behavior Across Android & iOS**: Eliminate subtle divergences between Android `OkHttp` and iOS `NSURLSession` in TLS enforcement, pinning, mTLS, redirects, timeouts, and error types.
+- **First-Party KMP `commonMain` Artifact (`unireq-kmp`)**: Add a single Gradle dependency in `commonMain` — Android uses the UniFFI AAR (`Dispatchers.IO`), while iOS embeds precompiled `libunireq.a` directly inside `.klib` via Kotlin/Native `cinterop` with **zero Swift glue code**.
+- **Raw-Bytes FFI (`serde`-Free) + 64 KiB Streaming + Per-Stream Cancellation**:
+  - Transfers raw bytes (`Vec<u8>` / `Data` / `ByteArray`) so JSON / Protobuf / GraphQL models stay native in Swift & Kotlin.
+  - `CancellationToken` cleanly aborts only the cancelled HTTP/2 (`RST_STREAM`) or HTTP/3 (`STOP_SENDING`) stream without disrupting sibling multiplexed requests.
+  - File-backed `download_to_file` & `upload_from_file` stream in fixed 64 KiB chunks across HTTP/1.1, HTTP/2, and HTTP/3.
 - **Uncompromising TLS 1.3-Only Security**:
   - Plaintext `http://` and non-HTTPS schemes rejected **before any network I/O** (`HttpError::InsecureUrl`).
-  - HTTPS → HTTP redirect downgrades blocked (`https_only(true)`), and `Authorization` / `Cookie` stripped on cross-origin redirects.
-  - TLS 1.2 **compiled out** of `rustls` (`ring` provider) and **TLS 1.3 enforced at runtime**.
-  - Choose between bundled **`webpki-roots`** (default), **OS-native trust verification** (`rustls-platform-verifier`: Apple `SecTrust` / zero-config Android `X509TrustManager`), **Root CA PEM pinning**, **SPKI SHA-256 public key pinning with backup pins**, and **mutual TLS (mTLS)**.
-- **Production Supply-Chain & Platform Readiness**: 16 KB ELF page-aligned Android `.so` binaries (Android 15+ Play Store requirement), CI zero-bloat & binary-size guards, SLSA build provenance attestations, and real Android Emulator + iOS Simulator TLS 1.3 E2E CI.
+  - HTTPS → HTTP redirect downgrades blocked, and `Authorization` / `Cookie` / `Proxy-Authorization` stripped on cross-origin redirects.
+  - TLS 1.2 **compiled out** of `rustls` (`ring` provider, zero `aws-lc-rs`) and **TLS 1.3 enforced at runtime** on both TCP and QUIC.
+  - Identical security API across HTTP/1.1, HTTP/2, and HTTP/3: **`webpki-roots`** (default), **OS-native trust verification** (`rustls-platform-verifier`: Apple `SecTrust` / zero-config Android `X509TrustManager`), **Root CA PEM pinning**, **SPKI SHA-256 public key pinning with backup pins**, and **mutual TLS (mTLS)**. TLS verification failures over QUIC **never** silently fall back to TCP.
+- **Production Supply-Chain & Platform Readiness**: 16 KB ELF page-aligned Android `.so` binaries (Android 15+ Play Store requirement), CI bloat/size & `tls12`-exclusion guards, SLSA build provenance attestations, and real Android Emulator + iOS Simulator E2E CI.
 
 ---
 
 ## Why `unireq`?
 
-| Capability | Ktor (`OkHttp` + `Darwin`) | `reqwest` + `tokio` + UniFFI | **`unireq`** |
+| Capability | Ktor (`OkHttp` + `Darwin`) | `reqwest` + UniFFI | **`unireq` (v0.3.0)** |
 | --- | --- | --- | --- |
-| Underlying Engine | Two separate OS engines | Single Rust core | **Single Rust core (`ureq` + `rustls`)** |
-| TLS 1.3 Enforcement | OS / engine-specific config | Opt-in (TLS 1.2 compiled in) | **TLS 1.3 only (compile-time & runtime)** |
-| Pinning & mTLS | Implemented separately per OS | Unified in Rust | **Identical API: Root CA, SPKI SHA-256 + backup pins, mTLS, OS Verifier** |
-| Async Runtime Overhead | OS-managed | Bundles `tokio` + FFI bridge | **Zero (`Task.detached` / `Dispatchers.IO` + `CancellationToken`)** |
-| Serialization Overhead | Native | Often bundles `serde` | **Zero (raw bytes across FFI + 64 KiB file streaming)** |
-| Native Binary Footprint | — | ~5–10+ MiB per ABI | **~1.35 MiB (macOS) / ~1.6 MiB (Android `arm64-v8a`, 16 KB aligned)** |
+| Underlying Engine | Two separate OS engines | Single Rust core | **Single Rust core (`hyper` + `quinn` + `h3` + `rustls`)** |
+| Wire Protocols | OS-dependent H1/H2/H3 | H1/H2 (H3 unstable) | **HTTP/1.1 + HTTP/2 + HTTP/3 (QUIC) with `Alt-Svc` & TCP fallback** |
+| TLS 1.3 Enforcement | OS / engine-specific config | Opt-in (TLS 1.2 compiled in) | **TLS 1.3 only (compile-time & runtime across TCP & QUIC)** |
+| Pinning & mTLS | Implemented separately per OS | Unified in Rust | **Identical API across H1/H2/H3: Root CA, SPKI SHA-256 + backup pins, mTLS, OS Verifier** |
+| Serialization Bloat | Native | Often bundles `serde` | **Zero (`serde`-free raw bytes across FFI + 64 KiB file streaming)** |
+| Native Binary Footprint | — | ~5–10+ MiB per ABI | **~2.33 MiB stripped (`libunireq.dylib`), 16 KB aligned Android `.so`** |
 
 ---
 
@@ -51,18 +58,21 @@ flowchart TD
     IOS["iOS / macOS App (SwiftPM Unireq + Codable + Task.detached)"]
     AND["Android App (UniFFI AAR + Dispatchers.IO)"]
     FFI["UniFFI / Kotlin Native cinterop (Raw bytes + CancellationToken + 64 KiB File Stream)"]
-    CORE["unireq Rust Core (Sync ureq Agent + Keep-Alive Pool + ClientOptions)"]
-    SEC["URL & Redirect Guard (Reject http://, block downgrades, strip cross-origin auth)"]
-    TLS["rustls (TLS 1.3 Only, TLS 1.2 compiled out) + ring + mTLS"]
-    CA["CertVerifierSource (webpki-roots / OS PlatformVerifier / Custom Root CA / SPKI Pins)"]
+    GUARD["URL & Redirect Guard (Reject http://, block downgrades, strip cross-origin auth)"]
+    ROUTER["Protocol Router (Auto / Http3Preferred / Http3Only / Http2Only / Http1Only + Alt-Svc & UDP Cooldown)"]
+    H3["HTTP/3 over QUIC (quinn + h3 + Happy Eyeballs IPv6/IPv4 + Multiplexed Pool)"]
+    H2["HTTP/2 & HTTP/1.1 over TCP (hyper + hyper-rustls + ALPN h2 / http/1.1)"]
+    TLS["rustls (TLS 1.3 Only, TLS 1.2 compiled out) + ring + SPKI Pinning + mTLS + OS PlatformVerifier"]
 
     KMP --> FFI
     IOS --> FFI
     AND --> FFI
-    FFI --> CORE
-    CORE --> SEC
-    SEC --> TLS
-    TLS --> CA
+    FFI --> GUARD
+    GUARD --> ROUTER
+    ROUTER --> H3
+    ROUTER --> H2
+    H3 --> TLS
+    H2 --> TLS
 ```
 
 ---
@@ -87,19 +97,26 @@ dependencyResolutionManagement {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("io.github.ishiikanade:unireq-kmp:0.2.0")
+            implementation("io.github.ishiikanade:unireq-kmp:0.3.0")
         }
     }
 }
 ```
 
 ```kotlin
+import io.github.ishiikanade.unireq.kmp.ClientOptions
 import io.github.ishiikanade.unireq.kmp.HttpMethod
 import io.github.ishiikanade.unireq.kmp.HttpRequest
+import io.github.ishiikanade.unireq.kmp.HttpVersionPolicy
 import io.github.ishiikanade.unireq.kmp.UnireqClient
 
-// Runs on Dispatchers.IO and automatically aborts the Rust socket if the coroutine is cancelled!
-val client = UnireqClient() // or UnireqClient.withPlatformVerifier(), withSpkiPins(...), withClientIdentity(...)
+// Proactively prefers HTTP/3 (QUIC) and falls back automatically to HTTP/2 / HTTP/1.1 over TCP!
+val client = UnireqClient.withOptions(
+    ClientOptions(
+        timeoutMs = 15_000L,
+        httpVersionPolicy = HttpVersionPolicy.HTTP_3_PREFERRED, // or AUTO (default: H2 + Alt-Svc -> H3)
+    )
+)
 
 val response = client.send(
     HttpRequest(
@@ -109,6 +126,7 @@ val response = client.send(
         body = """{"query":"{ viewer { id } }"}""".encodeToByteArray(),
     )
 )
+println("Negotiated protocol: ${response.httpVersion}") // HTTP_3, HTTP_2, or HTTP_1_1
 val cookies = response.setCookies() // lossless multi-value Set-Cookie preservation
 ```
 
@@ -118,7 +136,7 @@ Add `unireq` in Xcode (**Add Package Dependencies**) or `Package.swift` (fetches
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.2.0")
+    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.3.0")
 ]
 ```
 
@@ -126,7 +144,12 @@ dependencies: [
 import Foundation
 import Unireq
 
-let client = try Client.withPlatformVerifier(defaultTimeoutMs: 15_000)
+let client = try Client.withPlatformVerifierAndOptions(
+    options: ClientOptions(
+        timeoutMs: 15_000,
+        httpVersionPolicy: .http3Preferred
+    )
+)
 let token = CancellationToken()
 
 let response = try await withTaskCancellationHandler {
@@ -144,9 +167,10 @@ let response = try await withTaskCancellationHandler {
 } onCancel: {
     token.cancel()
 }
+print("Protocol: \(response.httpVersion)") // .http3, .http2, or .http11
 ```
 
-**SPKI SHA-256 Pinning (with backup pin) & mTLS:**
+**SPKI SHA-256 Pinning (with backup pin) & mTLS (enforced identically on HTTP/1.1, HTTP/2 & HTTP/3):**
 
 ```swift
 let pinned = try Client.withSpkiPins(
@@ -167,25 +191,27 @@ let mtls = try Client.withClientIdentity(
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("io.github.ishiikanade:unireq:0.2.0")
+    implementation("io.github.ishiikanade:unireq:0.3.0")
 }
 ```
 
 The AAR bundles all 4 Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, 16 KB page-aligned for Android 15+), UniFFI Kotlin bindings, transitive `net.java.dev.jna:jna:5.17.0@aar`, zero-config `UnireqInitProvider` for `rustls-platform-verifier`, and R8/ProGuard consumer rules.
 
-> Prebuilt `unireqFFI.xcframework.zip` and `unireq-0.2.0.aar` are also attached to [GitHub Releases](https://github.com/ishii-kanade/unireq/releases) with **SLSA build provenance attestations** (`gh attestation verify`), and Maven artifacts are mirrored to GitHub Packages (`https://maven.pkg.github.com/ishii-kanade/unireq`).
+> Prebuilt `unireqFFI.xcframework.zip` and `unireq-0.3.0.aar` are attached to [GitHub Releases](https://github.com/ishii-kanade/unireq/releases) with **SLSA build provenance attestations** (`gh attestation verify`), and Maven artifacts are mirrored to GitHub Packages (`https://maven.pkg.github.com/ishii-kanade/unireq`).
 
 ---
 
 ## Exported API (UniFFI)
 
 - **`HttpMethod`**: `Get`, `Post`, `Put`, `Delete`, `Patch`, `Head`, `Options`
+- **`HttpProtocol`**: `Http11`, `Http2`, `Http3` (reported on `HttpResponse.http_version` & `DownloadResult.http_version`)
+- **`HttpVersionPolicy`**: `Auto` (default: H2/H1 + `Alt-Svc` H3 upgrade), `Http3Preferred` (proactive QUIC + fast TCP fallback), `Http3Only`, `Http2Only`, `Http1Only`
 - **`HttpHeader`**: `{ name: String, value: String }`
 - **`HttpRequest`**: `{ url, method, headers: HashMap<String, String>, body: Option<Vec<u8>>, timeout_ms: Option<u64> }`
-- **`HttpResponse`**: `{ status: u16, headers: HashMap<String, String>, header_entries: Vec<HttpHeader>, body: Vec<u8> }`
-- **`ClientOptions`**: `{ timeout_ms, connect_timeout_ms, read_timeout_ms, max_redirects, max_response_body_bytes, user_agent }`
-- **`DownloadResult`** & **`TransferProgress`**: File streaming result & chunk progress callback interface
-- **`CancellationToken`**: Cooperative in-flight socket abort (`new()`, `cancel()`, `is_cancelled()`)
+- **`HttpResponse`**: `{ status: u16, headers: HashMap<String, String>, header_entries: Vec<HttpHeader>, body: Vec<u8>, http_version: HttpProtocol }`
+- **`ClientOptions`**: `{ timeout_ms, connect_timeout_ms, read_timeout_ms, max_redirects, max_response_body_bytes, user_agent, http_version_policy }`
+- **`DownloadResult`** & **`TransferProgress`**: File streaming result (including `http_version`) & 64 KiB chunk progress callback interface
+- **`CancellationToken`**: Cooperative per-stream cancellation (`new()`, `cancel()`, `is_cancelled()`)
 - **`HttpError`**: `InsecureUrl`, `InvalidUrl`, `InvalidHeader`, `Timeout`, `TlsError`, `NetworkError`, `ResponseTooLarge { limit_bytes, reason }`, `Cancelled`
 - **`Client`**:
   - `new()` / `with_timeout(ms)` / `with_options(options)`
@@ -202,22 +228,22 @@ The AAR bundles all 4 Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`,
 
 Every pull request and push to `main` passes a 3-job verification suite in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
-1. **Rust Unit Tests, Clippy & Zero-Bloat / Size Guard (`ubuntu-latest`)**: 20 offline tests covering TLS 1.3 enforcement, TLS 1.2 rejection, plaintext & redirect downgrade blocking, cross-origin `Authorization`/`Cookie` header stripping, SPKI pinning, mTLS, `ClientOptions`, `ResponseTooLarge`, multi-value `Set-Cookie`, `HEAD`/`OPTIONS`, mid-flight `CancellationToken`, 64 KiB file streaming, OS platform verifier, and `kmp_ffi` — plus `scripts/check-bloat-and-size.sh` verifying zero `tokio`/`serde`, no `tls12` feature, and strict stripped release size ceiling.
-2. **Android Emulator TLS 1.3 GraphQL E2E & KMP Android Build (`ubuntu-latest` + KVM)**: Cross-compiles `libunireq.so` via `cargo-ndk`, verifies **16 KB ELF page alignment** (`scripts/check-elf-16kb.py`), runs 4 Espresso/UniFFI tests on [`reactivecircus/android-emulator-runner@v2`](https://github.com/reactivecircus/android-emulator-runner) (`API 34`, including live TLS 1.3 GraphQL fetch/UI rendering, `http://` rejection, `webpki-roots` & Android `X509TrustManager` platform verifier verification), and verifies `packages/android` AAR + `packages/kmp` `androidMain` compilation.
-3. **iOS Simulator TLS 1.3 GraphQL E2E & KMP `iosSimulatorArm64Test` (`macos-15`)**: Builds `unireqFFI.xcframework` via [scripts/build-ios-xcframework.sh](scripts/build-ios-xcframework.sh), runs 4 XCTests + 1 XCUITest for [examples/ios-graphql-sample](examples/ios-graphql-sample/) (including Apple `SecTrust` platform verifier), and executes `unireq-kmp` `commonTest` (`UnireqKmpCommonTest`) live on the iOS Simulator via Kotlin/Native `cinterop` + embedded `libunireq.a`.
+1. **Rust Unit Tests, Clippy & Security/Size Guard (`ubuntu-latest`)**: 26 offline tests covering HTTP/1.1, 8-way multiplexed HTTP/2 over a single TLS 1.3 connection, 8-way multiplexed HTTP/3 (QUIC) + file streaming over a single QUIC connection, `Alt-Svc` H2 → H3 auto-upgrade, UDP-unreachable H3 → H2 TCP fallback, Happy Eyeballs IPv6/IPv4 QUIC racing, TLS 1.3 enforcement & TLS 1.2 rejection, plaintext & redirect downgrade blocking, cross-origin `Authorization`/`Cookie` stripping, SPKI pinning & mTLS over both TCP and QUIC, `ClientOptions`, `ResponseTooLarge`, multi-value `Set-Cookie`, `HEAD`/`OPTIONS`, mid-flight `CancellationToken`, OS platform verifier, and `kmp_ffi` — plus `scripts/check-bloat-and-size.sh` verifying zero `serde`/`reqwest`/`aws-lc-rs`, no `tls12` feature, and stripped binary budget.
+2. **Android Emulator TLS 1.3 GraphQL E2E & KMP Android Build (`ubuntu-latest` + KVM)**: Cross-compiles `libunireq.so` via `cargo-ndk`, verifies **16 KB ELF page alignment** (`scripts/check-elf-16kb.py`), runs 5 Espresso/UniFFI tests on [`reactivecircus/android-emulator-runner@v2`](https://github.com/reactivecircus/android-emulator-runner) (`API 34`, including live TLS 1.3 GraphQL fetch/UI rendering, `http://` rejection, `webpki-roots` & Android `X509TrustManager` verification, and `HTTP3_PREFERRED` → TCP TLS 1.3 fallback), and verifies `packages/android` AAR + `packages/kmp` `androidMain` compilation.
+3. **iOS Simulator TLS 1.3 GraphQL E2E & KMP `iosSimulatorArm64Test` (`macos-15`)**: Builds `unireqFFI.xcframework` via [scripts/build-ios-xcframework.sh](scripts/build-ios-xcframework.sh), runs 5 XCTests (including Apple `SecTrust` and `.http3Preferred` → TCP fallback) + 1 XCUITest for [examples/ios-graphql-sample](examples/ios-graphql-sample/), and executes `unireq-kmp` `commonTest` (`UnireqKmpCommonTest`) live on the iOS Simulator via Kotlin/Native `cinterop` + embedded `libunireq.a`.
 
 ---
 
 ## Local Development, Branching & Releases
 
 ```bash
-# Unit tests, lint & zero-bloat/size guard
+# Unit tests, lint & security/size guard
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release && ./scripts/check-bloat-and-size.sh
 ```
 
-Automated multi-platform publishing is handled by [.github/workflows/release.yml](.github/workflows/release.yml) (`gh workflow run release.yml -f version=0.2.0`), building and publishing SwiftPM Universal XCFramework, 4-ABI 16 KB-aligned Android AAR, KMP `commonMain` (`unireq-kmp`) artifacts, SLSA build provenance attestations, and external consumer verification.
+Automated multi-platform publishing is handled by [.github/workflows/release.yml](.github/workflows/release.yml) (`gh workflow run release.yml -f version=0.3.0`), building and publishing SwiftPM Universal XCFramework, 4-ABI 16 KB-aligned Android AAR, KMP `commonMain` (`unireq-kmp`) artifacts, SLSA build provenance attestations, and external consumer verification.
 
 ---
 
