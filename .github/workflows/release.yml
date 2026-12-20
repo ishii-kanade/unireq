@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "SemVer version without 'v' prefix (e.g. 0.1.0)"
+        description: "SemVer version without 'v' prefix (e.g. 0.3.0)"
         required: true
-        default: "0.1.0"
+        default: "0.3.0"
 
 permissions:
   contents: write
@@ -454,7 +454,7 @@ jobs:
             --notes "$(cat <<EOF
           ## unireq ${VERSION}
 
-          Ultra-small, TLS 1.3-only unified synchronous HTTPS client core for iOS (Swift), macOS, Android, and KMP built with Rust + UniFFI.
+          TLS 1.3-only unified HTTP/1.1, HTTP/2 & HTTP/3 (QUIC) client core for iOS (Swift), macOS, Android, and KMP built with Rust + UniFFI.
 
           ### iOS / macOS (Swift Package Manager)
           \`\`\`swift
@@ -561,6 +561,9 @@ jobs:
           } catch HttpError.InsecureUrl(let reason) {
               print("SwiftPM check 1/2 PASSED: rejected http:// -> \(reason)")
           }
+
+          let h3Client = Client.withOptions(options: ClientOptions(timeoutMs: 12_000, httpVersionPolicy: .http3Preferred))
+          precondition(h3Client.defaultTimeoutMs() == 12_000, "unexpected custom timeout")
 
           do {
               _ = try Client.withCustomRootPem(rootCaPem: Data("invalid-pem".utf8), defaultTimeoutMs: 5_000)
