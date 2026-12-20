@@ -1,14 +1,15 @@
 mod cancel;
 mod client;
 mod kmp_ffi;
+mod runtime;
 mod tls;
 mod types;
 
 pub use cancel::CancellationToken;
 pub use client::{Client, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_TIMEOUT_MS};
 pub use types::{
-    ClientOptions, DownloadResult, HttpError, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
-    TransferProgress,
+    ClientOptions, DownloadResult, HttpError, HttpHeader, HttpMethod, HttpProtocol, HttpRequest,
+    HttpResponse, HttpVersionPolicy, TransferProgress,
 };
 
 uniffi::setup_scaffolding!();
@@ -1118,6 +1119,7 @@ rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN99MZRKxtO0ZGt\n\
                 max_redirects: Some(0),
                 max_response_body_bytes: Some(32),
                 user_agent: Some("unireq-test/0.2".to_string()),
+                ..Default::default()
             },
         )
         .expect("strict client");
@@ -1419,5 +1421,214 @@ rrXJmGGmsjTGKCJFzR2e3n8Egh/YlK3t6tM+abgnUPN99MZRKxtO0ZGt\n\
             Client::with_platform_verifier(5_000),
             Err(HttpError::TlsError { .. })
         ));
+    }
+
+    fn test_alpn_server_config(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {
+        let cert =
+            CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM).expect("valid server cert PEM");
+        let key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM).expect("valid server key PEM");
+        let provider = ring_crypto_provider();
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("ring supports TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("valid server cert/key pair");
+        config.alpn_protocols = alpn;
+        Arc::new(config)
+    }
+
+    fn spawn_dual_h2_h1_server(
+        alpn: Vec<Vec<u8>>,
+        expected_conns: usize,
+        delay_ms: u64,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio_rustls::TlsAcceptor;
+
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind H2/H1 listener");
+        std_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let port = std_listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+        let acceptor = TlsAcceptor::from(test_alpn_server_config(alpn));
+
+        let handle = crate::runtime::shared_runtime().spawn(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+            for _ in 0..expected_conns {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_clone.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let (_, server_conn) = tls.get_ref();
+                    assert_eq!(
+                        server_conn.protocol_version(),
+                        Some(rustls::ProtocolVersion::TLSv1_3)
+                    );
+                    let is_h2 = server_conn.alpn_protocol() == Some(b"h2".as_slice());
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| async move {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        let path = req.uri().path().to_string();
+                        let body = format!("ok:{path}");
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("x-proto", if is_h2 { "h2" } else { "http/1.1" })
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("build response"),
+                        )
+                    });
+                    if is_h2 {
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    } else {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        (port, accepted, handle)
+    }
+
+    #[test]
+    fn http2_alpn_multiplexes_concurrent_requests_over_single_tls13_connection() {
+        let (port, accepted, _server) =
+            spawn_dual_h2_h1_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 4, 15);
+
+        let client = Client::with_custom_root_pem(TEST_CA_CERT_PEM.to_vec(), 5_000)
+            .expect("custom root client");
+
+        // Warm up the pooled HTTP/2 connection with 1 request first.
+        let warm = client
+            .send(HttpRequest {
+                url: format!("https://localhost:{port}/h2/warm"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("H2 warm-up request should succeed");
+        assert_eq!(warm.status, 200);
+        assert_eq!(warm.http_version, crate::HttpProtocol::Http2);
+        assert_eq!(warm.body, b"ok:/h2/warm");
+
+        // Fire 8 concurrent overlapping requests and verify they multiplex over the single connection.
+        let mut workers = Vec::new();
+        for idx in 0..8usize {
+            let c = Arc::clone(&client);
+            workers.push(thread::spawn(move || {
+                let res = c
+                    .send(HttpRequest {
+                        url: format!("https://localhost:{port}/h2/req-{idx}"),
+                        method: HttpMethod::Get,
+                        headers: HashMap::new(),
+                        body: None,
+                        timeout_ms: None,
+                    })
+                    .expect("multiplexed H2 request should succeed");
+                assert_eq!(res.status, 200);
+                assert_eq!(res.http_version, crate::HttpProtocol::Http2);
+                assert_eq!(res.headers.get("x-proto").map(String::as_str), Some("h2"));
+                assert_eq!(res.body, format!("ok:/h2/req-{idx}").into_bytes());
+            }));
+        }
+        for w in workers {
+            w.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "all 9 requests must multiplex over a single TLS 1.3 HTTP/2 connection"
+        );
+    }
+
+    #[test]
+    fn http_version_policy_enforces_http1_only_and_http2_only() {
+        // 1. Dual H2 + H1 server: Http1Only negotiates HTTP/1.1, Http2Only negotiates HTTP/2.
+        let (dual_port, _, _dual_server) =
+            spawn_dual_h2_h1_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 4, 0);
+
+        let h1_client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                http_version_policy: Some(crate::HttpVersionPolicy::Http1Only),
+                ..Default::default()
+            },
+        )
+        .expect("Http1Only client");
+        let h1_res = h1_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{dual_port}/only-h1"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("Http1Only should succeed");
+        assert_eq!(h1_res.status, 200);
+        assert_eq!(h1_res.http_version, crate::HttpProtocol::Http11);
+        assert_eq!(
+            h1_res.headers.get("x-proto").map(String::as_str),
+            Some("http/1.1")
+        );
+
+        let h2_client = Client::with_custom_root_pem_and_options(
+            TEST_CA_CERT_PEM.to_vec(),
+            crate::ClientOptions {
+                timeout_ms: Some(5_000),
+                http_version_policy: Some(crate::HttpVersionPolicy::Http2Only),
+                ..Default::default()
+            },
+        )
+        .expect("Http2Only client");
+        let h2_res = h2_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{dual_port}/only-h2"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect("Http2Only should succeed against H2 server");
+        assert_eq!(h2_res.status, 200);
+        assert_eq!(h2_res.http_version, crate::HttpProtocol::Http2);
+        assert_eq!(h2_res.headers.get("x-proto").map(String::as_str), Some("h2"));
+
+        // 2. HTTP/1.1-only TLS 1.3 server must be rejected by Http2Only client.
+        let (h1_only_port, _, _h1_only_server) =
+            spawn_dual_h2_h1_server(vec![b"http/1.1".to_vec()], 2, 0);
+        let err = h2_client
+            .send(HttpRequest {
+                url: format!("https://localhost:{h1_only_port}/must-fail"),
+                method: HttpMethod::Get,
+                headers: HashMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("Http2Only must fail against HTTP/1.1-only server");
+        assert!(
+            matches!(err, HttpError::TlsError { .. } | HttpError::NetworkError { .. }),
+            "expected TlsError or NetworkError when server lacks h2, got {err:?}"
+        );
     }
 }

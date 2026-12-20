@@ -10,7 +10,9 @@ import uniffi.unireq.Client
 import uniffi.unireq.ClientOptions as UniClientOptions
 import uniffi.unireq.HttpException
 import uniffi.unireq.HttpMethod as UniHttpMethod
+import uniffi.unireq.HttpProtocol as UniHttpProtocol
 import uniffi.unireq.HttpRequest as UniHttpRequest
+import uniffi.unireq.HttpVersionPolicy as UniHttpVersionPolicy
 
 actual class UnireqClient internal constructor(
     private val delegate: Client,
@@ -42,6 +44,7 @@ actual class UnireqClient internal constructor(
                 headers = response.headers,
                 headerEntries = response.headerEntries.map { HttpHeader(it.name, it.value) },
                 body = response.body,
+                httpVersion = response.httpVersion.toKmpProtocol(),
             )
         } finally {
             registration?.dispose()
@@ -152,7 +155,22 @@ private fun ClientOptions.toUniFfi(): UniClientOptions = UniClientOptions(
     maxRedirects = maxRedirects?.toUInt(),
     maxResponseBodyBytes = maxResponseBodyBytes?.toULong(),
     userAgent = userAgent,
+    httpVersionPolicy = httpVersionPolicy?.toUniFfi(),
 )
+
+private fun HttpVersionPolicy.toUniFfi(): UniHttpVersionPolicy = when (this) {
+    HttpVersionPolicy.AUTO -> UniHttpVersionPolicy.AUTO
+    HttpVersionPolicy.HTTP_3_PREFERRED -> UniHttpVersionPolicy.HTTP3_PREFERRED
+    HttpVersionPolicy.HTTP_3_ONLY -> UniHttpVersionPolicy.HTTP3_ONLY
+    HttpVersionPolicy.HTTP_2_ONLY -> UniHttpVersionPolicy.HTTP2_ONLY
+    HttpVersionPolicy.HTTP_1_ONLY -> UniHttpVersionPolicy.HTTP1_ONLY
+}
+
+private fun UniHttpProtocol.toKmpProtocol(): HttpProtocol = when (this) {
+    UniHttpProtocol.HTTP11 -> HttpProtocol.HTTP_1_1
+    UniHttpProtocol.HTTP2 -> HttpProtocol.HTTP_2
+    UniHttpProtocol.HTTP3 -> HttpProtocol.HTTP_3
+}
 
 private fun HttpException.toKmpException(): UnireqException = when (this) {
     is HttpException.InsecureUrl -> UnireqException.InsecureUrl(reason)

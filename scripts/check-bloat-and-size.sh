@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Verify zero async runtimes / serialization bloat in target runtime dependencies
+# 1. Verify forbidden bloat / cross-compile-breaking crates remain excluded from runtime deps
 TREE="$(cargo tree -e no-proc-macro)"
-for forbidden in "tokio " "serde " "serde_json " "async-std " "reqwest "; do
+for forbidden in "serde " "serde_json " "async-std " "reqwest " "aws-lc-rs " "aws-lc-sys "; do
   if echo "$TREE" | grep -q "$forbidden"; then
     echo "ERROR: Forbidden runtime dependency detected in cargo tree: $forbidden" >&2
     echo "$TREE" | grep "$forbidden" >&2
     exit 1
   fi
 done
-echo "OK: Zero tokio / serde / reqwest runtime dependencies."
+echo "OK: Zero serde / reqwest / aws-lc-rs runtime dependencies."
 
 # 2. Verify rustls tls12 feature is excluded at compile time
-RUSTLS_LINE="$(cargo tree -e no-proc-macro -f '{p} {f}' | grep 'rustls v' | head -n 1)"
+RUSTLS_LINE="$(cargo tree -e no-proc-macro -f '{p} {f}' | grep -E '(^|[[:space:]])rustls v' | head -n 1)"
 echo "rustls features: $RUSTLS_LINE"
 if echo "$RUSTLS_LINE" | grep -q "tls12"; then
   echo "ERROR: rustls 'tls12' feature must remain compiled out!" >&2
@@ -21,8 +21,8 @@ if echo "$RUSTLS_LINE" | grep -q "tls12"; then
 fi
 echo "OK: rustls TLS 1.2 feature is compiled out."
 
-# 3. Verify stripped release shared library size stays within budget (<= 2.5 MiB)
-MAX_BYTES="${UNIREQ_MAX_CDYLIB_BYTES:-2621440}"
+# 3. Verify stripped release shared library size stays within budget (<= 8.0 MiB)
+MAX_BYTES="${UNIREQ_MAX_CDYLIB_BYTES:-8388608}"
 LIB_PATH=""
 for candidate in target/release/libunireq.so target/release/libunireq.dylib; do
   if [ -f "$candidate" ]; then

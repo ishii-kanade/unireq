@@ -1,25 +1,39 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::error::Error as StdError;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ureq::Agent;
-use ureq::config::{Config, RedirectAuthHeaders};
-use ureq::http::header::{CONTENT_LENGTH, HeaderName, HeaderValue};
-use ureq::http::{HeaderMap, Method, Request, Response, Uri};
-use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::Connector;
+use bytes::Bytes;
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderName, HeaderValue, LOCATION,
+    PROXY_AUTHORIZATION, TRANSFER_ENCODING, USER_AGENT,
+};
+use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use tokio::fs::File as TokioFile;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
 
-use crate::cancel::{ActiveTokenGuard, CancellableTcpConnector, CancellationToken};
+use crate::cancel::CancellationToken;
+use crate::runtime::block_on_runtime;
 use crate::tls::{
-    CertVerifierSource, ClientIdentity, Tls13Connector, build_tls13_client_config,
-    parse_client_identity_pem, parse_root_store_from_pem, parse_spki_pins,
+    CertVerifierSource, ClientIdentity, build_tls13_client_config, parse_client_identity_pem,
+    parse_root_store_from_pem, parse_spki_pins,
 };
 use crate::types::{
-    ClientOptions, DownloadResult, HttpError, HttpHeader, HttpRequest, HttpResponse,
-    TransferProgress,
+    ClientOptions, DownloadResult, HttpError, HttpHeader, HttpProtocol, HttpRequest, HttpResponse,
+    HttpVersionPolicy, TransferProgress,
 };
 
 /// Default total request timeout (30 seconds).
@@ -28,8 +42,89 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// Default safety cap for response bodies read into memory (64 MiB).
 pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default maximum HTTPS redirects followed automatically.
+const DEFAULT_MAX_REDIRECTS: u32 = 10;
+
 /// Fixed streaming chunk size (64 KiB) for file-backed transfers.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Request body supporting both zero-overhead in-memory payloads and backpressured
+/// 64 KiB chunked file streaming without buffering entire files in RAM.
+pub(crate) enum RequestBody {
+    InMemory(Option<Bytes>),
+    Stream {
+        rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
+        remaining: u64,
+    },
+}
+
+impl RequestBody {
+    pub(crate) fn empty() -> Self {
+        Self::InMemory(None)
+    }
+
+    pub(crate) fn from_bytes(bytes: Bytes) -> Self {
+        if bytes.is_empty() {
+            Self::InMemory(None)
+        } else {
+            Self::InMemory(Some(bytes))
+        }
+    }
+
+    pub(crate) fn from_stream(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
+        total_len: u64,
+    ) -> Self {
+        Self::Stream {
+            rx,
+            remaining: total_len,
+        }
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::InMemory(slot) => match slot.take() {
+                Some(bytes) if !bytes.is_empty() => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                _ => Poll::Ready(None),
+            },
+            Self::Stream { rx, remaining } => match rx.poll_recv(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        *remaining = remaining.saturating_sub(data.len() as u64);
+                    }
+                    Poll::Ready(Some(Ok(frame)))
+                }
+                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::InMemory(slot) => slot.as_ref().is_none_or(|b| b.is_empty()),
+            Self::Stream { remaining, .. } => *remaining == 0,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::InMemory(slot) => {
+                SizeHint::with_exact(slot.as_ref().map_or(0, |b| b.len() as u64))
+            }
+            Self::Stream { remaining, .. } => SizeHint::with_exact(*remaining),
+        }
+    }
+}
 
 /// Validates that `url` is a well-formed `https://` URI with a non-empty host.
 ///
@@ -114,7 +209,7 @@ fn validate_headers(
     Ok(validated)
 }
 
-fn extract_response_headers(
+pub(crate) fn extract_response_headers(
     header_map: &HeaderMap,
 ) -> (HashMap<String, String>, Vec<HttpHeader>) {
     let mut headers = HashMap::with_capacity(header_map.len());
@@ -137,128 +232,386 @@ fn extract_response_headers(
     (headers, header_entries)
 }
 
-/// Reader adapter reporting upload progress in bounded chunks.
-struct ProgressReader<'a, R: Read> {
-    inner: R,
-    total_bytes: Option<u64>,
-    transferred: u64,
-    progress: Option<&'a dyn TransferProgress>,
-}
-
-impl<R: Read> Read for ProgressReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let max_len = buf.len().min(STREAM_CHUNK_BYTES);
-        let n = self.inner.read(&mut buf[..max_len])?;
-        if n > 0 {
-            self.transferred = self.transferred.saturating_add(n as u64);
-            if let Some(cb) = self.progress {
-                cb.on_progress(self.transferred, self.total_bytes);
-            }
-        }
-        Ok(n)
+fn protocol_from_version(version: Version) -> HttpProtocol {
+    match version {
+        Version::HTTP_2 => HttpProtocol::Http2,
+        Version::HTTP_3 => HttpProtocol::Http3,
+        _ => HttpProtocol::Http11,
     }
 }
 
-/// Synchronous, connection-pooled HTTPS client enforcing TLS 1.3.
-///
-/// Designed to be called from background threads/dispatchers on mobile platforms
-/// (e.g. `Dispatchers.IO` on Android, `Task.detached` / actor executor on iOS).
-#[derive(uniffi::Object)]
-pub struct Client {
-    agent: Agent,
+fn origin_key(uri: &Uri) -> (String, u16) {
+    let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+    let port = uri.port_u16().unwrap_or(443);
+    (host, port)
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn resolve_redirect_url(current: &Uri, location: &str) -> Result<String, HttpError> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(HttpError::InvalidUrl {
+            reason: "redirect Location header was empty".to_string(),
+        });
+    }
+
+    if loc.contains("://") || loc.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("http:")) {
+        return Ok(loc.to_string());
+    }
+
+    if loc.starts_with("//") {
+        return Ok(format!("https:{loc}"));
+    }
+
+    let authority = current
+        .authority()
+        .ok_or_else(|| HttpError::InvalidUrl {
+            reason: "current URI missing authority during redirect resolution".to_string(),
+        })?
+        .as_str();
+
+    if loc.starts_with('/') {
+        Ok(format!("https://{authority}{loc}"))
+    } else if loc.starts_with('?') {
+        Ok(format!("https://{authority}{}{loc}", current.path()))
+    } else {
+        let base_dir = current
+            .path()
+            .rsplit_once('/')
+            .map_or("", |(prefix, _)| prefix);
+        Ok(format!("https://{authority}{base_dir}/{loc}"))
+    }
+}
+
+fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+    let s = name.as_str();
+    s == "connection"
+        || s == "keep-alive"
+        || s == "proxy-connection"
+        || s == "transfer-encoding"
+        || s == "upgrade"
+}
+
+enum UploadPayload {
+    None,
+    InMemory(Bytes),
+    File {
+        path: String,
+        file_len: u64,
+        progress: Option<Arc<dyn TransferProgress>>,
+    },
+}
+
+struct ClientInner {
+    hyper_client: HyperClient<HttpsConnector<HttpConnector>, RequestBody>,
     default_timeout_ms: u64,
+    read_timeout_ms: Option<u64>,
+    max_redirects: u32,
     max_response_body_bytes: u64,
+    user_agent: Option<HeaderValue>,
+    http_version_policy: HttpVersionPolicy,
 }
 
-impl Client {
-    pub(crate) fn build_full(
-        options: ClientOptions,
-        verifier: CertVerifierSource,
-        spki_pins: Option<Vec<[u8; 32]>>,
-        client_identity: Option<ClientIdentity>,
-    ) -> Result<Self, HttpError> {
-        let default_timeout_ms = options.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        let max_response_body_bytes = options
-            .max_response_body_bytes
-            .unwrap_or(DEFAULT_MAX_RESPONSE_BODY_BYTES);
-
-        let mut cfg = Config::builder()
-            .https_only(true)
-            .http_status_as_error(false)
-            .redirect_auth_headers(RedirectAuthHeaders::Never)
-            .timeout_global(Some(Duration::from_millis(default_timeout_ms)));
-
-        if let Some(connect_ms) = options.connect_timeout_ms {
-            cfg = cfg.timeout_connect(Some(Duration::from_millis(connect_ms)));
+impl ClientInner {
+    async fn race_with_deadline_and_cancel<F, T>(
+        fut: F,
+        deadline: Instant,
+        token: Option<&CancellationToken>,
+        cancel_msg: &'static str,
+    ) -> Result<T, HttpError>
+    where
+        F: std::future::Future<Output = Result<T, HttpError>>,
+    {
+        if let Some(tok) = token
+            && tok.is_cancelled()
+        {
+            return Err(HttpError::Cancelled {
+                reason: cancel_msg.to_string(),
+            });
         }
-        if let Some(read_ms) = options.read_timeout_ms {
-            cfg = cfg.timeout_per_read(Some(Duration::from_millis(read_ms)));
-        }
-        if let Some(max_redirects) = options.max_redirects {
-            cfg = cfg.max_redirects(max_redirects);
-            if max_redirects == 0 {
-                cfg = cfg.max_redirects_will_error(false);
+
+        match token {
+            Some(tok) => {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => Err(HttpError::Cancelled {
+                        reason: cancel_msg.to_string(),
+                    }),
+                    _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout {
+                        reason: "request exceeded timeout budget".to_string(),
+                    }),
+                    res = fut => res,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout {
+                        reason: "request exceeded timeout budget".to_string(),
+                    }),
+                    res = fut => res,
+                }
             }
         }
-        if let Some(ref ua) = options.user_agent {
-            cfg = cfg.user_agent(ua.as_str());
+    }
+
+    async fn build_hyper_body(
+        payload: &UploadPayload,
+    ) -> Result<(RequestBody, Option<u64>), HttpError> {
+        match payload {
+            UploadPayload::None => Ok((RequestBody::empty(), None)),
+            UploadPayload::InMemory(bytes) => {
+                let len = bytes.len() as u64;
+                Ok((RequestBody::from_bytes(bytes.clone()), Some(len)))
+            }
+            UploadPayload::File {
+                path,
+                file_len,
+                progress,
+            } => {
+                let mut file = TokioFile::open(path).await.map_err(|e| HttpError::NetworkError {
+                    reason: format!("failed to open source file '{path}': {e}"),
+                })?;
+                let total = *file_len;
+                let progress_cb = progress.clone();
+                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(2);
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                    let mut transferred: u64 = 0;
+                    loop {
+                        match file.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = Bytes::copy_from_slice(&buf[..n]);
+                                if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                                    break;
+                                }
+                                transferred = transferred.saturating_add(n as u64);
+                                if let Some(ref cb) = progress_cb {
+                                    cb.on_progress(transferred, Some(total));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                Ok((RequestBody::from_stream(rx, total), Some(total)))
+            }
         }
-
-        let config = cfg.build();
-        let tls_config = build_tls13_client_config(verifier, spki_pins, client_identity)?;
-        let connector = ()
-            .chain(CancellableTcpConnector::default())
-            .chain(Tls13Connector::new(tls_config));
-
-        let agent = Agent::with_parts(config, connector, DefaultResolver::default());
-
-        Ok(Self {
-            agent,
-            default_timeout_ms,
-            max_response_body_bytes,
-        })
     }
 
-    pub(crate) fn build_with_verifier(
-        default_timeout_ms: u64,
-        verifier: CertVerifierSource,
-    ) -> Self {
-        let options = ClientOptions {
-            timeout_ms: Some(default_timeout_ms),
-            ..ClientOptions::default()
-        };
-        Self::build_full(options, verifier, None, None)
-            .expect("default WebPKI / custom root store TLS 1.3 config is valid")
-    }
-
-    fn run_request<B: ureq::AsSendBody>(
+    async fn send_single_hyper_hop(
         &self,
-        method: Method,
-        uri: Uri,
+        method: &Method,
+        uri: &Uri,
         headers: &[(HeaderName, HeaderValue)],
-        body: B,
-        timeout_ms: Option<u64>,
-    ) -> Result<Response<ureq::Body>, ureq::Error> {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(header_map) = builder.headers_mut() {
+        payload: &UploadPayload,
+        deadline: Instant,
+        token: Option<&CancellationToken>,
+    ) -> Result<hyper::Response<Incoming>, HttpError> {
+        if self.http_version_policy == HttpVersionPolicy::Http3Only {
+            return Err(HttpError::NetworkError {
+                reason: "HTTP/3 transport is not yet enabled in this build".to_string(),
+            });
+        }
+
+        let (body, exact_len) = Self::build_hyper_body(payload).await?;
+
+        let mut req_builder = Request::builder().method(method.clone()).uri(uri.clone());
+        let mut has_user_agent = false;
+        let mut has_content_length = false;
+
+        if let Some(map) = req_builder.headers_mut() {
             for (name, value) in headers {
-                header_map.append(name.clone(), value.clone());
+                if self.http_version_policy != HttpVersionPolicy::Http1Only
+                    && is_hop_by_hop_header(name)
+                {
+                    continue;
+                }
+                if *name == USER_AGENT {
+                    has_user_agent = true;
+                }
+                if *name == CONTENT_LENGTH {
+                    has_content_length = true;
+                }
+                map.append(name.clone(), value.clone());
+            }
+
+            if !has_user_agent
+                && let Some(ref ua) = self.user_agent
+            {
+                map.insert(USER_AGENT, ua.clone());
+            }
+
+            if !has_content_length
+                && let Some(len) = exact_len
+                && let Ok(val) = HeaderValue::from_str(&len.to_string())
+            {
+                map.insert(CONTENT_LENGTH, val);
             }
         }
 
-        let mut req = builder.body(body)?;
-        if let Some(ms) = timeout_ms {
-            req = self
-                .agent
-                .configure_request(req)
-                .timeout_global(Some(Duration::from_millis(ms)))
-                .build();
-        }
+        let req = req_builder.body(body).map_err(|e| HttpError::InvalidHeader {
+            reason: format!("failed to build HTTP request: {e}"),
+        })?;
 
-        self.agent.run(req)
+        let fut = async {
+            self.hyper_client
+                .request(req)
+                .await
+                .map_err(map_hyper_legacy_error)
+        };
+
+        Self::race_with_deadline_and_cancel(
+            fut,
+            deadline,
+            token,
+            "request cancelled during network I/O",
+        )
+        .await
     }
 
-    fn execute_request(
+    async fn execute_with_redirects(
+        &self,
+        initial_uri: Uri,
+        initial_method: Method,
+        initial_headers: Vec<(HeaderName, HeaderValue)>,
+        mut payload: UploadPayload,
+        effective_timeout_ms: u64,
+        token: Option<&CancellationToken>,
+    ) -> Result<(hyper::Response<Incoming>, Instant), HttpError> {
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout_ms);
+        let mut current_uri = initial_uri;
+        let mut current_method = initial_method;
+        let mut current_headers = initial_headers;
+        let mut redirects_followed: u32 = 0;
+
+        loop {
+            let response = self
+                .send_single_hyper_hop(
+                    &current_method,
+                    &current_uri,
+                    &current_headers,
+                    &payload,
+                    deadline,
+                    token,
+                )
+                .await?;
+
+            if self.max_redirects > 0
+                && is_redirect_status(response.status())
+                && let Some(loc_val) = response.headers().get(LOCATION)
+            {
+                if redirects_followed >= self.max_redirects {
+                    return Err(HttpError::NetworkError {
+                        reason: format!("exceeded maximum redirects ({})", self.max_redirects),
+                    });
+                }
+
+                let loc_str = loc_val.to_str().map_err(|e| HttpError::InvalidUrl {
+                    reason: format!("invalid Location header in redirect: {e}"),
+                })?;
+                let resolved = resolve_redirect_url(&current_uri, loc_str)?;
+                let next_uri = validate_https_url(&resolved)?;
+
+                if origin_key(&next_uri) != origin_key(&current_uri) {
+                    current_headers.retain(|(name, _)| {
+                        *name != AUTHORIZATION
+                            && *name != COOKIE
+                            && *name != PROXY_AUTHORIZATION
+                    });
+                }
+
+                let status = response.status();
+                let should_switch_to_get = (status == StatusCode::SEE_OTHER
+                    && current_method != Method::HEAD)
+                    || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
+                        && current_method == Method::POST);
+                if should_switch_to_get {
+                    current_method = Method::GET;
+                    payload = UploadPayload::None;
+                    current_headers.retain(|(name, _)| {
+                        *name != CONTENT_LENGTH
+                            && *name != CONTENT_TYPE
+                            && *name != TRANSFER_ENCODING
+                    });
+                }
+
+                current_uri = next_uri;
+                redirects_followed += 1;
+                continue;
+            }
+
+            return Ok((response, deadline));
+        }
+    }
+
+    fn next_read_deadline(&self, global_deadline: Instant) -> Instant {
+        match self.read_timeout_ms {
+            Some(ms) => global_deadline.min(Instant::now() + Duration::from_millis(ms)),
+            None => global_deadline,
+        }
+    }
+
+    async fn read_body_to_vec(
+        &self,
+        mut body: Incoming,
+        global_deadline: Instant,
+        token: Option<&CancellationToken>,
+    ) -> Result<Vec<u8>, HttpError> {
+        let mut out = Vec::new();
+        loop {
+            let step_deadline = self.next_read_deadline(global_deadline);
+            let next = Self::race_with_deadline_and_cancel(
+                async {
+                    match body.frame().await {
+                        Some(Ok(frame)) => Ok(Some(frame)),
+                        Some(Err(err)) => Err(map_hyper_error(err)),
+                        None => Ok(None),
+                    }
+                },
+                step_deadline,
+                token,
+                "request cancelled while reading response body",
+            )
+            .await?;
+
+            let Some(frame) = next else {
+                break;
+            };
+            if let Ok(data) = frame.into_data() {
+                let next_len = (out.len() as u64).saturating_add(data.len() as u64);
+                if next_len > self.max_response_body_bytes {
+                    return Err(HttpError::ResponseTooLarge {
+                        limit_bytes: self.max_response_body_bytes,
+                        reason: format!(
+                            "response body exceeded configured limit of {} bytes",
+                            self.max_response_body_bytes
+                        ),
+                    });
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn execute_request_async(
         &self,
         request: HttpRequest,
         token: Option<Arc<CancellationToken>>,
@@ -281,61 +634,329 @@ impl Client {
             });
         }
 
-        let _guard = token.as_ref().map(|t| ActiveTokenGuard::enter(Arc::clone(t)));
-
         let method = request.method.as_http_method();
-        let result = if let Some(body_bytes) = request.body {
-            self.run_request(method, uri, &validated_headers, body_bytes, request.timeout_ms)
+        let payload = if let Some(body_bytes) = request.body {
+            UploadPayload::InMemory(Bytes::from(body_bytes))
         } else if request.method.expects_body_by_default() {
-            self.run_request(
-                method,
-                uri,
-                &validated_headers,
-                Vec::<u8>::new(),
-                request.timeout_ms,
-            )
+            UploadPayload::InMemory(Bytes::new())
         } else {
-            self.run_request(method, uri, &validated_headers, (), request.timeout_ms)
+            UploadPayload::None
         };
 
-        let mut response = match result {
-            Ok(resp) => resp,
-            Err(err) => {
-                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
-                    return Err(HttpError::Cancelled {
-                        reason: "request cancelled during network I/O".to_string(),
-                    });
-                }
-                return Err(map_ureq_error(err));
-            }
-        };
+        let (response, deadline) = self
+            .execute_with_redirects(
+                uri,
+                method,
+                validated_headers,
+                payload,
+                effective_timeout_ms,
+                token.as_deref(),
+            )
+            .await?;
 
         let status = response.status().as_u16();
+        let http_version = protocol_from_version(response.version());
         let (headers, header_entries) = extract_response_headers(response.headers());
-
-        let body = match response
-            .body_mut()
-            .with_config()
-            .limit(self.max_response_body_bytes)
-            .read_to_vec()
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
-                    return Err(HttpError::Cancelled {
-                        reason: "request cancelled while reading response body".to_string(),
-                    });
-                }
-                return Err(map_ureq_error(err));
-            }
-        };
+        let body = self
+            .read_body_to_vec(response.into_body(), deadline, token.as_deref())
+            .await?;
 
         Ok(HttpResponse {
             status,
             headers,
             header_entries,
             body,
+            http_version,
         })
+    }
+
+    async fn download_to_file_async(
+        &self,
+        request: HttpRequest,
+        destination_path: String,
+        progress: Option<Arc<dyn TransferProgress>>,
+    ) -> Result<DownloadResult, HttpError> {
+        let uri = validate_https_url(&request.url)?;
+        let validated_headers = validate_headers(&request.headers)?;
+
+        let effective_timeout_ms = request.timeout_ms.unwrap_or(self.default_timeout_ms);
+        if effective_timeout_ms == 0 {
+            return Err(HttpError::Timeout {
+                reason: "request timeout is 0ms".to_string(),
+            });
+        }
+
+        let dest = Path::new(&destination_path);
+        let mut out_file = TokioFile::create(dest)
+            .await
+            .map_err(|e| HttpError::NetworkError {
+                reason: format!("failed to create destination file '{destination_path}': {e}"),
+            })?;
+
+        let method = request.method.as_http_method();
+        let payload = if let Some(body_bytes) = request.body {
+            UploadPayload::InMemory(Bytes::from(body_bytes))
+        } else if request.method.expects_body_by_default() {
+            UploadPayload::InMemory(Bytes::new())
+        } else {
+            UploadPayload::None
+        };
+
+        let (response, deadline) = match self
+            .execute_with_redirects(
+                uri,
+                method,
+                validated_headers,
+                payload,
+                effective_timeout_ms,
+                None,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(err);
+            }
+        };
+
+        let status = response.status().as_u16();
+        let http_version = protocol_from_version(response.version());
+        let total_bytes = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let (headers, header_entries) = extract_response_headers(response.headers());
+
+        let mut body = response.into_body();
+        let mut bytes_written: u64 = 0;
+
+        loop {
+            let step_deadline = self.next_read_deadline(deadline);
+            let next = Self::race_with_deadline_and_cancel(
+                async {
+                    match body.frame().await {
+                        Some(Ok(frame)) => Ok(Some(frame)),
+                        Some(Err(err)) => Err(map_hyper_error(err)),
+                        None => Ok(None),
+                    }
+                },
+                step_deadline,
+                None,
+                "download cancelled",
+            )
+            .await;
+
+            let frame = match next {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(err) => {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(err);
+                }
+            };
+
+            if let Ok(data) = frame.into_data() {
+                for slice in data.chunks(STREAM_CHUNK_BYTES) {
+                    let next_total = bytes_written.saturating_add(slice.len() as u64);
+                    if next_total > self.max_response_body_bytes {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(dest).await;
+                        return Err(HttpError::ResponseTooLarge {
+                            limit_bytes: self.max_response_body_bytes,
+                            reason: format!(
+                                "downloaded response exceeded limit of {} bytes",
+                                self.max_response_body_bytes
+                            ),
+                        });
+                    }
+
+                    if let Err(e) = out_file.write_all(slice).await {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(dest).await;
+                        return Err(HttpError::NetworkError {
+                            reason: format!("failed writing to '{destination_path}': {e}"),
+                        });
+                    }
+
+                    bytes_written = next_total;
+                    if let Some(ref cb) = progress {
+                        cb.on_progress(bytes_written, total_bytes);
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = out_file.flush().await {
+            drop(out_file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(HttpError::NetworkError {
+                reason: format!("failed flushing '{destination_path}': {e}"),
+            });
+        }
+
+        Ok(DownloadResult {
+            status,
+            headers,
+            header_entries,
+            bytes_written,
+            http_version,
+        })
+    }
+
+    async fn upload_from_file_async(
+        &self,
+        request: HttpRequest,
+        source_path: String,
+        progress: Option<Arc<dyn TransferProgress>>,
+    ) -> Result<HttpResponse, HttpError> {
+        let uri = validate_https_url(&request.url)?;
+        let validated_headers = validate_headers(&request.headers)?;
+
+        let effective_timeout_ms = request.timeout_ms.unwrap_or(self.default_timeout_ms);
+        if effective_timeout_ms == 0 {
+            return Err(HttpError::Timeout {
+                reason: "request timeout is 0ms".to_string(),
+            });
+        }
+
+        let metadata = tokio::fs::metadata(&source_path)
+            .await
+            .map_err(|e| HttpError::NetworkError {
+                reason: format!("failed to stat source file '{source_path}': {e}"),
+            })?;
+        let file_len = metadata.len();
+
+        let method = request.method.as_http_method();
+        let payload = UploadPayload::File {
+            path: source_path,
+            file_len,
+            progress,
+        };
+
+        let (response, deadline) = self
+            .execute_with_redirects(
+                uri,
+                method,
+                validated_headers,
+                payload,
+                effective_timeout_ms,
+                None,
+            )
+            .await?;
+
+        let status = response.status().as_u16();
+        let http_version = protocol_from_version(response.version());
+        let (headers, header_entries) = extract_response_headers(response.headers());
+        let body = self
+            .read_body_to_vec(response.into_body(), deadline, None)
+            .await?;
+
+        Ok(HttpResponse {
+            status,
+            headers,
+            header_entries,
+            body,
+            http_version,
+        })
+    }
+}
+
+/// Connection-pooled, multiplexed HTTPS client enforcing TLS 1.3 across HTTP/1.1,
+/// HTTP/2, and HTTP/3 (QUIC).
+///
+/// Designed to be called from background threads/dispatchers on mobile platforms
+/// (e.g. `Dispatchers.IO` on Android, `Task.detached` / actor executor on iOS)
+/// while multiplexing concurrent requests internally on a shared Tokio runtime.
+#[derive(uniffi::Object)]
+pub struct Client {
+    inner: Arc<ClientInner>,
+}
+
+impl Client {
+    pub(crate) fn build_full(
+        options: ClientOptions,
+        verifier: CertVerifierSource,
+        spki_pins: Option<Vec<[u8; 32]>>,
+        client_identity: Option<ClientIdentity>,
+    ) -> Result<Self, HttpError> {
+        let default_timeout_ms = options.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        let max_response_body_bytes = options
+            .max_response_body_bytes
+            .unwrap_or(DEFAULT_MAX_RESPONSE_BODY_BYTES);
+        let max_redirects = options.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS);
+        let http_version_policy = options.http_version_policy.unwrap_or_default();
+
+        let user_agent = match options.user_agent {
+            Some(ref ua) => Some(HeaderValue::from_str(ua).map_err(|e| {
+                HttpError::InvalidHeader {
+                    reason: format!("invalid User-Agent header '{ua}': {e}"),
+                }
+            })?),
+            None => None,
+        };
+
+        let tls_config = build_tls13_client_config(verifier, spki_pins, client_identity)?;
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.enforce_http(false);
+        http_connector.set_nodelay(true);
+        if let Some(connect_ms) = options.connect_timeout_ms {
+            http_connector.set_connect_timeout(Some(Duration::from_millis(connect_ms)));
+        }
+
+        let https_connector = match http_version_policy {
+            HttpVersionPolicy::Http1Only => HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config)
+                .https_only()
+                .enable_http1()
+                .wrap_connector(http_connector),
+            HttpVersionPolicy::Http2Only => HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config)
+                .https_only()
+                .enable_http2()
+                .wrap_connector(http_connector),
+            HttpVersionPolicy::Auto
+            | HttpVersionPolicy::Http3Preferred
+            | HttpVersionPolicy::Http3Only => HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config)
+                .https_only()
+                .enable_all_versions()
+                .wrap_connector(http_connector),
+        };
+
+        let mut builder = HyperClient::builder(TokioExecutor::new());
+        if http_version_policy == HttpVersionPolicy::Http2Only {
+            builder.http2_only(true);
+        }
+        let hyper_client = builder.build(https_connector);
+
+        Ok(Self {
+            inner: Arc::new(ClientInner {
+                hyper_client,
+                default_timeout_ms,
+                read_timeout_ms: options.read_timeout_ms,
+                max_redirects,
+                max_response_body_bytes,
+                user_agent,
+                http_version_policy,
+            }),
+        })
+    }
+
+    pub(crate) fn build_with_verifier(
+        default_timeout_ms: u64,
+        verifier: CertVerifierSource,
+    ) -> Self {
+        let options = ClientOptions {
+            timeout_ms: Some(default_timeout_ms),
+            ..ClientOptions::default()
+        };
+        Self::build_full(options, verifier, None, None)
+            .expect("default WebPKI / custom root store TLS 1.3 config is valid")
     }
 }
 
@@ -500,21 +1121,23 @@ impl Client {
 
     /// Returns the client's default request timeout in milliseconds.
     pub fn default_timeout_ms(&self) -> u64 {
-        self.default_timeout_ms
+        self.inner.default_timeout_ms
     }
 
-    /// Executes an HTTPS request synchronously over TLS 1.3 and returns the raw response.
+    /// Executes an HTTPS request over TLS 1.3 and returns the raw response.
     pub fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        self.execute_request(request, None)
+        let inner = Arc::clone(&self.inner);
+        block_on_runtime(async move { inner.execute_request_async(request, None).await })
     }
 
-    /// Executes an HTTPS request synchronously over TLS 1.3 with cooperative cancellation.
+    /// Executes an HTTPS request over TLS 1.3 with cooperative cancellation.
     pub fn send_cancellable(
         &self,
         request: HttpRequest,
         token: Arc<CancellationToken>,
     ) -> Result<HttpResponse, HttpError> {
-        self.execute_request(request, Some(token))
+        let inner = Arc::clone(&self.inner);
+        block_on_runtime(async move { inner.execute_request_async(request, Some(token)).await })
     }
 
     /// Streams an HTTPS response body directly to `destination_path` in fixed 64 KiB chunks
@@ -525,108 +1148,12 @@ impl Client {
         destination_path: String,
         progress: Option<Box<dyn TransferProgress>>,
     ) -> Result<DownloadResult, HttpError> {
-        let uri = validate_https_url(&request.url)?;
-        let validated_headers = validate_headers(&request.headers)?;
-
-        let effective_timeout_ms = request.timeout_ms.unwrap_or(self.default_timeout_ms);
-        if effective_timeout_ms == 0 {
-            return Err(HttpError::Timeout {
-                reason: "request timeout is 0ms".to_string(),
-            });
-        }
-
-        let dest = Path::new(&destination_path);
-        let mut out_file = File::create(dest).map_err(|e| HttpError::NetworkError {
-            reason: format!("failed to create destination file '{destination_path}': {e}"),
-        })?;
-
-        let method = request.method.as_http_method();
-        let response_res = if let Some(body_bytes) = request.body {
-            self.run_request(method, uri, &validated_headers, body_bytes, request.timeout_ms)
-        } else if request.method.expects_body_by_default() {
-            self.run_request(
-                method,
-                uri,
-                &validated_headers,
-                Vec::<u8>::new(),
-                request.timeout_ms,
-            )
-        } else {
-            self.run_request(method, uri, &validated_headers, (), request.timeout_ms)
-        };
-
-        let mut response = match response_res {
-            Ok(resp) => resp,
-            Err(err) => {
-                drop(out_file);
-                let _ = fs::remove_file(dest);
-                return Err(map_ureq_error(err));
-            }
-        };
-
-        let status = response.status().as_u16();
-        let total_bytes = response
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        let (headers, header_entries) = extract_response_headers(response.headers());
-
-        let mut reader = response.body_mut().as_reader();
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut bytes_written: u64 = 0;
-
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(out_file);
-                    let _ = fs::remove_file(dest);
-                    return Err(map_io_error(e));
-                }
-            };
-
-            let next_total = bytes_written.saturating_add(n as u64);
-            if next_total > self.max_response_body_bytes {
-                drop(out_file);
-                let _ = fs::remove_file(dest);
-                return Err(HttpError::ResponseTooLarge {
-                    limit_bytes: self.max_response_body_bytes,
-                    reason: format!(
-                        "downloaded response exceeded limit of {} bytes",
-                        self.max_response_body_bytes
-                    ),
-                });
-            }
-
-            if let Err(e) = out_file.write_all(&buf[..n]) {
-                drop(out_file);
-                let _ = fs::remove_file(dest);
-                return Err(HttpError::NetworkError {
-                    reason: format!("failed writing to '{destination_path}': {e}"),
-                });
-            }
-
-            bytes_written = next_total;
-            if let Some(ref cb) = progress {
-                cb.on_progress(bytes_written, total_bytes);
-            }
-        }
-
-        if let Err(e) = out_file.flush() {
-            drop(out_file);
-            let _ = fs::remove_file(dest);
-            return Err(HttpError::NetworkError {
-                reason: format!("failed flushing '{destination_path}': {e}"),
-            });
-        }
-
-        Ok(DownloadResult {
-            status,
-            headers,
-            header_entries,
-            bytes_written,
+        let inner = Arc::clone(&self.inner);
+        let progress_arc: Option<Arc<dyn TransferProgress>> = progress.map(Arc::from);
+        block_on_runtime(async move {
+            inner
+                .download_to_file_async(request, destination_path, progress_arc)
+                .await
         })
     }
 
@@ -638,135 +1165,93 @@ impl Client {
         source_path: String,
         progress: Option<Box<dyn TransferProgress>>,
     ) -> Result<HttpResponse, HttpError> {
-        let uri = validate_https_url(&request.url)?;
-        let mut validated_headers = validate_headers(&request.headers)?;
-
-        let effective_timeout_ms = request.timeout_ms.unwrap_or(self.default_timeout_ms);
-        if effective_timeout_ms == 0 {
-            return Err(HttpError::Timeout {
-                reason: "request timeout is 0ms".to_string(),
-            });
-        }
-
-        let file = File::open(&source_path).map_err(|e| HttpError::NetworkError {
-            reason: format!("failed to open source file '{source_path}': {e}"),
-        })?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| HttpError::NetworkError {
-                reason: format!("failed to stat source file '{source_path}': {e}"),
-            })?
-            .len();
-
-        let has_content_length = validated_headers
-            .iter()
-            .any(|(name, _)| *name == CONTENT_LENGTH);
-        if !has_content_length {
-            let len_val = HeaderValue::from_str(&file_len.to_string()).map_err(|e| {
-                HttpError::InvalidHeader {
-                    reason: format!("invalid Content-Length: {e}"),
-                }
-            })?;
-            validated_headers.push((CONTENT_LENGTH, len_val));
-        }
-
-        let mut reader = ProgressReader {
-            inner: file,
-            total_bytes: Some(file_len),
-            transferred: 0,
-            progress: progress.as_deref(),
-        };
-
-        let send_body = ureq::SendBody::from_reader(&mut reader);
-        let method = request.method.as_http_method();
-        let mut response = self
-            .run_request(method, uri, &validated_headers, send_body, request.timeout_ms)
-            .map_err(map_ureq_error)?;
-
-        let status = response.status().as_u16();
-        let (headers, header_entries) = extract_response_headers(response.headers());
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(self.max_response_body_bytes)
-            .read_to_vec()
-            .map_err(map_ureq_error)?;
-
-        Ok(HttpResponse {
-            status,
-            headers,
-            header_entries,
-            body,
+        let inner = Arc::clone(&self.inner);
+        let progress_arc: Option<Arc<dyn TransferProgress>> = progress.map(Arc::from);
+        block_on_runtime(async move {
+            inner
+                .upload_from_file_async(request, source_path, progress_arc)
+                .await
         })
     }
 }
 
-fn contains_rustls_error(io_err: &io::Error) -> bool {
-    if let Some(inner) = io_err.get_ref() {
-        if inner.is::<rustls::Error>() {
+fn contains_rustls_error_chain(err: &(dyn StdError + 'static)) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<rustls::Error>() {
             return true;
         }
-        let mut source = inner.source();
-        while let Some(err) = source {
-            if err.is::<rustls::Error>() {
-                return true;
-            }
-            source = err.source();
+        if let Some(io_err) = e.downcast_ref::<io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && contains_rustls_error_chain(inner)
+        {
+            return true;
         }
+        cur = e.source();
     }
     false
 }
 
-fn map_io_error(io_err: io::Error) -> HttpError {
-    if contains_rustls_error(&io_err) {
-        HttpError::TlsError {
-            reason: io_err.to_string(),
+fn contains_timeout_chain(err: &(dyn StdError + 'static)) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                return true;
+            }
+            if let Some(inner) = io_err.get_ref()
+                && contains_timeout_chain(inner)
+            {
+                return true;
+            }
         }
-    } else if matches!(
-        io_err.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    ) {
-        HttpError::Timeout {
-            reason: io_err.to_string(),
-        }
-    } else {
-        HttpError::NetworkError {
-            reason: io_err.to_string(),
-        }
+        cur = e.source();
+    }
+    false
+}
+
+fn map_hyper_legacy_error(err: hyper_util::client::legacy::Error) -> HttpError {
+    if contains_rustls_error_chain(&err) {
+        return HttpError::TlsError {
+            reason: format_error_chain(&err),
+        };
+    }
+    if contains_timeout_chain(&err) {
+        return HttpError::Timeout {
+            reason: format_error_chain(&err),
+        };
+    }
+    HttpError::NetworkError {
+        reason: format_error_chain(&err),
     }
 }
 
-fn map_ureq_error(err: ureq::Error) -> HttpError {
-    match err {
-        ureq::Error::RequireHttpsOnly(msg) => HttpError::InsecureUrl { reason: msg },
-        ureq::Error::Timeout(timeout) => HttpError::Timeout {
-            reason: format!("request timed out ({timeout})"),
-        },
-        ureq::Error::Tls(msg) => HttpError::TlsError {
-            reason: msg.to_string(),
-        },
-        ureq::Error::BadUri(msg) => HttpError::InvalidUrl { reason: msg },
-        ureq::Error::Http(e) => HttpError::InvalidHeader {
-            reason: e.to_string(),
-        },
-        ureq::Error::BodyExceedsLimit(limit) => HttpError::ResponseTooLarge {
-            limit_bytes: limit,
-            reason: format!("response body exceeded configured limit of {limit} bytes"),
-        },
-        ureq::Error::Other(boxed) => {
-            if boxed.is::<rustls::Error>() {
-                HttpError::TlsError {
-                    reason: boxed.to_string(),
-                }
-            } else {
-                HttpError::NetworkError {
-                    reason: boxed.to_string(),
-                }
-            }
-        }
-        ureq::Error::Io(io_err) => map_io_error(io_err),
-        other => HttpError::NetworkError {
-            reason: other.to_string(),
-        },
+fn map_hyper_error(err: hyper::Error) -> HttpError {
+    if contains_rustls_error_chain(&err) {
+        return HttpError::TlsError {
+            reason: format_error_chain(&err),
+        };
     }
+    if err.is_timeout() || contains_timeout_chain(&err) {
+        return HttpError::Timeout {
+            reason: format_error_chain(&err),
+        };
+    }
+    HttpError::NetworkError {
+        reason: format_error_chain(&err),
+    }
+}
+
+fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        msg.push_str(": ");
+        msg.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    msg
 }

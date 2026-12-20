@@ -31,12 +31,12 @@
 
 Never weaken or violate any of the following constraints:
 
-- **Zero async runtime (`tokio`-free)**: Rust stays purely synchronous (`ureq`); concurrency is delegated to Swift (`Task.detached`) and Kotlin (`Dispatchers.IO`).
-- **Minimal runtime dependencies (`serde`-free)**: Never add `serde` or `serde_json` to target runtime dependencies (`cargo tree -e no-proc-macro`). Transfer raw bytes (`Vec<u8>`) across UniFFI.
+- **Internal Tokio multiplexing behind synchronous FFI**: Rust uses a shared internal `tokio` runtime to drive multiplexed HTTP/1.1, HTTP/2 (`hyper`), and HTTP/3 (`quinn` + `h3`) connections while exposing a backward-compatible blocking FFI facade for Swift (`Task.detached`) and Kotlin (`Dispatchers.IO` / `unireq-kmp`).
+- **Raw-bytes FFI (`serde`-free & `ring`-only)**: Never add `serde`, `serde_json`, `reqwest`, or `aws-lc-rs` to target runtime dependencies (`cargo tree -e no-proc-macro`). Transfer raw bytes (`Vec<u8>`) across UniFFI.
 - **Secure-by-Default & TLS 1.3 Only**:
   - Plaintext `http://` and non-HTTPS schemes must be rejected before network I/O (`HttpError::InsecureUrl`).
-  - HTTPS → HTTP redirect downgrades must remain blocked (`https_only(true)`).
-  - TLS 1.2 must remain excluded at compile time and TLS 1.3 enforced at runtime in `src/tls.rs`.
+  - HTTPS → HTTP redirect downgrades must remain blocked (`HttpError::InsecureUrl`), and cross-origin redirects must strip `Authorization`, `Cookie`, and `Proxy-Authorization`.
+  - TLS 1.2 must remain excluded at compile time and TLS 1.3 enforced at runtime in `src/tls.rs` across both TCP and QUIC.
   - Never expose flags that disable certificate chain or hostname/SAN verification.
 - **Proc-macro UniFFI only**: Use `#[uniffi::export]` and `uniffi::setup_scaffolding!()` without `.udl` files or `build.rs`. When running `uniffi-bindgen`, always pass an unstripped debug host library (`cargo build --lib`).
 - **Release size profile**: Preserve `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).

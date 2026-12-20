@@ -11,6 +11,22 @@ enum class HttpMethod {
     OPTIONS,
 }
 
+/** Negotiated wire HTTP protocol version for a response. */
+enum class HttpProtocol {
+    HTTP_1_1,
+    HTTP_2,
+    HTTP_3,
+}
+
+/** Protocol selection and fallback policy for [UnireqClient]. */
+enum class HttpVersionPolicy {
+    AUTO,
+    HTTP_3_PREFERRED,
+    HTTP_3_ONLY,
+    HTTP_2_ONLY,
+    HTTP_1_ONLY,
+}
+
 /** Raw HTTP header key/value entry preserving repeated headers (such as multiple `Set-Cookie`). */
 data class HttpHeader(
     val name: String,
@@ -51,6 +67,7 @@ data class HttpResponse(
     val headers: Map<String, String>,
     val headerEntries: List<HttpHeader>,
     val body: ByteArray,
+    val httpVersion: HttpProtocol = HttpProtocol.HTTP_1_1,
 ) {
     /** Convenience helper returning all `Set-Cookie` header values without lossy comma-joining. */
     fun setCookies(): List<String> =
@@ -62,7 +79,8 @@ data class HttpResponse(
         return status == other.status &&
             headers == other.headers &&
             headerEntries == other.headerEntries &&
-            body.contentEquals(other.body)
+            body.contentEquals(other.body) &&
+            httpVersion == other.httpVersion
     }
 
     override fun hashCode(): Int {
@@ -70,6 +88,7 @@ data class HttpResponse(
         result = 31 * result + headers.hashCode()
         result = 31 * result + headerEntries.hashCode()
         result = 31 * result + body.contentHashCode()
+        result = 31 * result + httpVersion.hashCode()
         return result
     }
 }
@@ -82,6 +101,7 @@ data class ClientOptions(
     val maxRedirects: Int? = null,
     val maxResponseBodyBytes: Long? = null,
     val userAgent: String? = null,
+    val httpVersionPolicy: HttpVersionPolicy? = null,
 )
 
 /** Typed exception hierarchy thrown by [UnireqClient] identically on Android and iOS. */

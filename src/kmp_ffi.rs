@@ -14,7 +14,9 @@ use crate::client::{Client, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_TIMEOUT_MS}
 use crate::tls::{
     CertVerifierSource, parse_client_identity_pem, parse_root_store_from_pem, parse_spki_pins,
 };
-use crate::types::{ClientOptions, HttpError, HttpHeader, HttpMethod, HttpRequest};
+use crate::types::{
+    ClientOptions, HttpError, HttpHeader, HttpMethod, HttpProtocol, HttpRequest, HttpVersionPolicy,
+};
 
 /// Opaque client handle owned by Kotlin/Native and freed via `unireq_kmp_client_free`.
 pub struct UnireqKmpClient {
@@ -52,6 +54,8 @@ pub struct UnireqKmpClientConfig {
     pub client_cert_pem_len: usize,
     pub client_key_pem_ptr: *const u8,
     pub client_key_pem_len: usize,
+    /// `0`=Auto, `1`=Http3Preferred, `2`=Http3Only, `3`=Http2Only, `4`=Http1Only.
+    pub http_version_policy: u8,
 }
 
 /// Result returned by `unireq_kmp_client_create` (free with `unireq_kmp_client_result_free`).
@@ -92,6 +96,8 @@ pub struct UnireqKmpResponse {
     pub body_len: usize,
     pub error_reason_ptr: *mut u8,
     pub error_reason_len: usize,
+    /// Negotiated wire protocol: `0`=Http11, `1`=Http2, `2`=Http3.
+    pub http_version: u8,
 }
 
 const ERR_NONE: u8 = 0;
@@ -232,6 +238,27 @@ fn method_from_code(code: u8) -> Result<HttpMethod, HttpError> {
     }
 }
 
+fn policy_from_code(code: u8) -> Result<HttpVersionPolicy, HttpError> {
+    match code {
+        0 => Ok(HttpVersionPolicy::Auto),
+        1 => Ok(HttpVersionPolicy::Http3Preferred),
+        2 => Ok(HttpVersionPolicy::Http3Only),
+        3 => Ok(HttpVersionPolicy::Http2Only),
+        4 => Ok(HttpVersionPolicy::Http1Only),
+        _ => Err(HttpError::NetworkError {
+            reason: format!("unsupported HTTP version policy code: {code}"),
+        }),
+    }
+}
+
+fn protocol_to_code(protocol: HttpProtocol) -> u8 {
+    match protocol {
+        HttpProtocol::Http11 => 0,
+        HttpProtocol::Http2 => 1,
+        HttpProtocol::Http3 => 2,
+    }
+}
+
 fn client_err_result(err: HttpError) -> *mut UnireqKmpClientResult {
     let (kind, _, reason) = error_parts(err);
     let (ptr, len) = into_raw_bytes(reason.into_bytes());
@@ -256,6 +283,7 @@ fn response_err(err: HttpError) -> *mut UnireqKmpResponse {
         body_len: 0,
         error_reason_ptr: ptr,
         error_reason_len: len,
+        http_version: 0,
     }))
 }
 
@@ -285,6 +313,11 @@ pub unsafe extern "C" fn unireq_kmp_client_create(
         None
     };
 
+    let http_version_policy = match policy_from_code(cfg.http_version_policy) {
+        Ok(p) => Some(p),
+        Err(err) => return client_err_result(err),
+    };
+
     let options = ClientOptions {
         timeout_ms: Some(if cfg.timeout_ms == 0 {
             DEFAULT_TIMEOUT_MS
@@ -300,6 +333,7 @@ pub unsafe extern "C" fn unireq_kmp_client_create(
             cfg.max_response_body_bytes
         }),
         user_agent,
+        http_version_policy,
     };
 
     let verifier = match cfg.verifier_mode {
@@ -506,6 +540,7 @@ pub unsafe extern "C" fn unireq_kmp_client_send(
                 body_len,
                 error_reason_ptr: ptr::null_mut(),
                 error_reason_len: 0,
+                http_version: protocol_to_code(resp.http_version),
             }))
         }
         Err(err) => response_err(err),
@@ -547,6 +582,7 @@ mod tests {
             client_cert_pem_len: 0,
             client_key_pem_ptr: ptr::null(),
             client_key_pem_len: 0,
+            http_version_policy: 0,
         }
     }
 

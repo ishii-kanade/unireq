@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use ureq::http::Method;
+use http::Method;
 
 /// Supported HTTP methods exposed across UniFFI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -31,6 +31,32 @@ impl HttpMethod {
     pub(crate) fn expects_body_by_default(self) -> bool {
         matches!(self, Self::Post | Self::Put | Self::Patch)
     }
+}
+
+/// Wire HTTP protocol version negotiated for a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum HttpProtocol {
+    Http11,
+    Http2,
+    Http3,
+}
+
+/// Protocol selection and fallback policy for `Client`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum HttpVersionPolicy {
+    /// Default: HTTP/2 + HTTP/1.1 via TLS ALPN, automatically upgrading to HTTP/3 (QUIC)
+    /// when advertised via `Alt-Svc`, with automatic fast TCP fallback.
+    #[default]
+    Auto,
+    /// Proactively attempt HTTP/3 (QUIC) first and automatically fall back to TCP
+    /// (HTTP/2 or HTTP/1.1) if UDP/QUIC is unreachable or times out.
+    Http3Preferred,
+    /// Require HTTP/3 (QUIC) exclusively without TCP fallback.
+    Http3Only,
+    /// Require HTTP/2 over TCP + TLS 1.3 exclusively (ALPN `"h2"`).
+    Http2Only,
+    /// Require HTTP/1.1 over TCP + TLS 1.3 exclusively.
+    Http1Only,
 }
 
 /// Raw HTTP header key/value pair preserving duplicates (such as multiple `Set-Cookie` headers).
@@ -65,6 +91,8 @@ pub struct HttpResponse {
     /// Raw response header entries in wire order, preserving repeated headers like `Set-Cookie`.
     pub header_entries: Vec<HttpHeader>,
     pub body: Vec<u8>,
+    /// Negotiated wire HTTP protocol (`Http11`, `Http2`, or `Http3`).
+    pub http_version: HttpProtocol,
 }
 
 /// Result returned by `Client::download_to_file`.
@@ -74,6 +102,8 @@ pub struct DownloadResult {
     pub headers: HashMap<String, String>,
     pub header_entries: Vec<HttpHeader>,
     pub bytes_written: u64,
+    /// Negotiated wire HTTP protocol (`Http11`, `Http2`, or `Http3`).
+    pub http_version: HttpProtocol,
 }
 
 /// Configurable client options exposed across UniFFI.
@@ -85,10 +115,10 @@ pub struct ClientOptions {
     /// Total per-request timeout budget in milliseconds (defaults to 30,000 ms).
     #[uniffi(default)]
     pub timeout_ms: Option<u64>,
-    /// TCP/TLS connect timeout in milliseconds.
+    /// TCP/QUIC connect timeout in milliseconds.
     #[uniffi(default)]
     pub connect_timeout_ms: Option<u64>,
-    /// Per-read socket timeout in milliseconds.
+    /// Per-read frame/chunk timeout in milliseconds.
     #[uniffi(default)]
     pub read_timeout_ms: Option<u64>,
     /// Maximum number of HTTPS redirects to follow (defaults to 10; `0` disables redirects).
@@ -100,6 +130,9 @@ pub struct ClientOptions {
     /// Optional default `User-Agent` header value.
     #[uniffi(default)]
     pub user_agent: Option<String>,
+    /// Protocol negotiation & fallback policy (defaults to `HttpVersionPolicy::Auto`).
+    #[uniffi(default)]
+    pub http_version_policy: Option<HttpVersionPolicy>,
 }
 
 /// Progress callback invoked incrementally during file-backed streaming transfers.
