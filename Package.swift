@@ -25,8 +25,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "unireqFFI",
-            url: "https://github.com/ishii-kanade/unireq/releases/download/0.2.0/unireqFFI.xcframework.zip",
-            checksum: "e14e03d4bbd2569146a468dd96eb4737266cf31bc71bb6b6a2b92770b7d4e542"
+            url: "https://github.com/ishii-kanade/unireq/releases/download/0.3.0/unireqFFI.xcframework.zip",
+            checksum: "1fc7fad9d3f15f4c49071ab6d87a3d4c485372c3aaac11dc842f3c8c349d1f60"
         ),
     ]
 )
