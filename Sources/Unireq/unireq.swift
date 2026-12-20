@@ -829,6 +829,18 @@ public protocol ClientProtocol: AnyObject, Sendable {
     func sendCancellable(request: HttpRequest, token: CancellationToken) throws  -> HttpResponse
     
     /**
+     * Streams WHATWG Server-Sent Events (`text/event-stream`) over HTTP/1.1, HTTP/2, or HTTP/3 (QUIC).
+     *
+     * - Reassembles multi-byte UTF-8 characters and `\r\n`/`\r`/`\n` sequences across arbitrary packet boundaries.
+     * - Resets `idle_timeout_ms` on every incoming chunk (including `: keep-alive` comments) so long-lived
+     * LLM or push streams do not hit whole-request timeout ceilings.
+     * - Invokes `listener.on_open` and `listener.on_event` synchronously on the calling FFI thread with
+     * bounded backpressure. Returning `false` from `on_event` cleanly aborts only this stream
+     * (`RST_STREAM` on HTTP/2, `STOP_SENDING` on HTTP/3) while preserving the pooled connection.
+     */
+    func streamSseEvents(request: HttpRequest, listener: SseListener, idleTimeoutMs: UInt64?, token: CancellationToken?) throws  -> SseStreamResult
+    
+    /**
      * Streams `source_path` directly as the HTTPS request body in fixed 64 KiB chunks
      * without buffering the file into a `Vec<u8>` across FFI.
      */
@@ -1081,6 +1093,29 @@ open func sendCancellable(request: HttpRequest, token: CancellationToken)throws 
             self.uniffiCloneHandle(),
         FfiConverterTypeHttpRequest_lower(request),
         FfiConverterTypeCancellationToken_lower(token),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Streams WHATWG Server-Sent Events (`text/event-stream`) over HTTP/1.1, HTTP/2, or HTTP/3 (QUIC).
+     *
+     * - Reassembles multi-byte UTF-8 characters and `\r\n`/`\r`/`\n` sequences across arbitrary packet boundaries.
+     * - Resets `idle_timeout_ms` on every incoming chunk (including `: keep-alive` comments) so long-lived
+     * LLM or push streams do not hit whole-request timeout ceilings.
+     * - Invokes `listener.on_open` and `listener.on_event` synchronously on the calling FFI thread with
+     * bounded backpressure. Returning `false` from `on_event` cleanly aborts only this stream
+     * (`RST_STREAM` on HTTP/2, `STOP_SENDING` on HTTP/3) while preserving the pooled connection.
+     */
+open func streamSseEvents(request: HttpRequest, listener: SseListener, idleTimeoutMs: UInt64?, token: CancellationToken?)throws  -> SseStreamResult  {
+    return try  FfiConverterTypeSseStreamResult_lift(try rustCallWithError(FfiConverterTypeHttpError_lift) {
+        uniffiCallStatus in
+    uniffi_unireq_fn_method_client_stream_sse_events(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeHttpRequest_lower(request),
+        FfiConverterCallbackInterfaceSseListener_lower(listener),
+        FfiConverterOptionUInt64.lower(idleTimeoutMs),
+        FfiConverterOptionTypeCancellationToken.lower(token),uniffiCallStatus
     )
 })
 }
@@ -1563,6 +1598,176 @@ public func FfiConverterTypeHttpResponse_lift(_ buf: RustBuffer) throws -> HttpR
 
 
 /**
+ * Single parsed WHATWG Server-Sent Event (`text/event-stream`).
+ */
+public struct SseEvent: Equatable, Hashable {
+    /**
+     * Event type (`"message"` by default when omitted by the server).
+     */
+    public var event: String
+    /**
+     * Reassembled UTF-8 payload (multiple `data:` lines joined with `"\n"`).
+     */
+    public var data: String
+    /**
+     * Most recent `Last-Event-ID` value (persists across events per WHATWG §9.2.6).
+     */
+    public var id: String?
+    /**
+     * Optional reconnection delay in milliseconds specified via `retry:`.
+     */
+    public var retryMs: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Event type (`"message"` by default when omitted by the server).
+         */event: String, 
+        /**
+         * Reassembled UTF-8 payload (multiple `data:` lines joined with `"\n"`).
+         */data: String, 
+        /**
+         * Most recent `Last-Event-ID` value (persists across events per WHATWG §9.2.6).
+         */id: String?, 
+        /**
+         * Optional reconnection delay in milliseconds specified via `retry:`.
+         */retryMs: UInt64?) {
+        self.event = event
+        self.data = data
+        self.id = id
+        self.retryMs = retryMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SseEvent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSseEvent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SseEvent {
+        return
+            try SseEvent(
+                event: FfiConverterString.read(from: &buf), 
+                data: FfiConverterString.read(from: &buf), 
+                id: FfiConverterOptionString.read(from: &buf), 
+                retryMs: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SseEvent, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.event, into: &buf)
+        FfiConverterString.write(value.data, into: &buf)
+        FfiConverterOptionString.write(value.id, into: &buf)
+        FfiConverterOptionUInt64.write(value.retryMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSseEvent_lift(_ buf: RustBuffer) throws -> SseEvent {
+    return try FfiConverterTypeSseEvent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSseEvent_lower(_ value: SseEvent) -> RustBuffer {
+    return FfiConverterTypeSseEvent.lower(value)
+}
+
+
+/**
+ * Summary returned when an SSE stream completes cleanly (EOF, early listener stop, or non-2xx status).
+ */
+public struct SseStreamResult: Equatable, Hashable {
+    public var status: UInt16
+    public var headers: [String: String]
+    public var headerEntries: [HttpHeader]
+    public var httpVersion: HttpProtocol
+    public var eventsDelivered: UInt64
+    /**
+     * Populated when the server returned a non-2xx response (e.g. 401/429 JSON error body)
+     * instead of a `2xx` event stream.
+     */
+    public var nonSseBody: Data?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: UInt16, headers: [String: String], headerEntries: [HttpHeader], httpVersion: HttpProtocol, eventsDelivered: UInt64, 
+        /**
+         * Populated when the server returned a non-2xx response (e.g. 401/429 JSON error body)
+         * instead of a `2xx` event stream.
+         */nonSseBody: Data?) {
+        self.status = status
+        self.headers = headers
+        self.headerEntries = headerEntries
+        self.httpVersion = httpVersion
+        self.eventsDelivered = eventsDelivered
+        self.nonSseBody = nonSseBody
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SseStreamResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSseStreamResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SseStreamResult {
+        return
+            try SseStreamResult(
+                status: FfiConverterUInt16.read(from: &buf), 
+                headers: FfiConverterDictionaryStringString.read(from: &buf), 
+                headerEntries: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
+                httpVersion: FfiConverterTypeHttpProtocol.read(from: &buf), 
+                eventsDelivered: FfiConverterUInt64.read(from: &buf), 
+                nonSseBody: FfiConverterOptionData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SseStreamResult, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.status, into: &buf)
+        FfiConverterDictionaryStringString.write(value.headers, into: &buf)
+        FfiConverterSequenceTypeHttpHeader.write(value.headerEntries, into: &buf)
+        FfiConverterTypeHttpProtocol.write(value.httpVersion, into: &buf)
+        FfiConverterUInt64.write(value.eventsDelivered, into: &buf)
+        FfiConverterOptionData.write(value.nonSseBody, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSseStreamResult_lift(_ buf: RustBuffer) throws -> SseStreamResult {
+    return try FfiConverterTypeSseStreamResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSseStreamResult_lower(_ value: SseStreamResult) -> RustBuffer {
+    return FfiConverterTypeSseStreamResult.lower(value)
+}
+
+
+/**
  * Structured errors returned across UniFFI.
  */
 public 
@@ -2027,6 +2232,185 @@ public func FfiConverterTypeHttpVersionPolicy_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * Callback interface receiving incremental Server-Sent Events on the calling FFI thread.
+ */
+public protocol SseListener: AnyObject, Sendable {
+    
+    /**
+     * Invoked once when response headers arrive.
+     */
+    func onOpen(status: UInt16, headers: [String: String], httpVersion: HttpProtocol) 
+    
+    /**
+     * Invoked for each complete `SseEvent`. Return `true` to continue, or `false` to stop early.
+     */
+    func onEvent(event: SseEvent)  -> Bool
+    
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceSseListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceSseListener = UniffiVTableCallbackInterfaceSseListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterCallbackInterfaceSseListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface SseListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterCallbackInterfaceSseListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface SseListener: handle missing in uniffiClone")
+            }
+        },
+        onOpen: { (
+            uniffiHandle: UInt64,
+            status: UInt16,
+            headers: RustBuffer,
+            httpVersion: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let headers = headers
+            nonisolated(unsafe) let httpVersion = httpVersion
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceSseListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onOpen(
+                     status: try FfiConverterUInt16.lift(status),
+                     headers: try FfiConverterDictionaryStringString.lift(headers),
+                     httpVersion: try FfiConverterTypeHttpProtocol_lift(httpVersion)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onEvent: { (
+            uniffiHandle: UInt64,
+            event: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let event = event
+
+            let makeCall: @Sendable () throws -> Bool = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceSseListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onEvent(
+                     event: try FfiConverterTypeSseEvent_lift(event)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceSseListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSseListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitSseListener() {
+    uniffi_unireq_fn_init_callback_vtable_sselistener(UniffiCallbackInterfaceSseListener.vtablePtr)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceSseListener {
+    fileprivate static let handleMap = UniffiHandleMap<SseListener>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceSseListener : FfiConverter {
+    typealias SwiftType = SseListener
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterCallbackInterfaceSseListener_lift(_ handle: UInt64) throws -> SseListener {
+    return try FfiConverterCallbackInterfaceSseListener.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterCallbackInterfaceSseListener_lower(_ v: SseListener) -> UInt64 {
+    return FfiConverterCallbackInterfaceSseListener.lower(v)
+}
+
+
+
+
+/**
  * Progress callback invoked incrementally during file-backed streaming transfers.
  */
 public protocol TransferProgress: AnyObject, Sendable {
@@ -2264,6 +2648,30 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCancellationToken: FfiConverterRustBuffer {
+    typealias SwiftType = CancellationToken?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCancellationToken.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCancellationToken.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeHttpVersionPolicy: FfiConverterRustBuffer {
     typealias SwiftType = HttpVersionPolicy?
 
@@ -2418,6 +2826,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_unireq_checksum_method_client_send_cancellable() != 62237) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_unireq_checksum_method_client_stream_sse_events() != 53969) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_unireq_checksum_method_client_upload_from_file() != 43293) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2454,10 +2865,17 @@ private let initializationResult: InitializationResult = {
     if (uniffi_unireq_checksum_constructor_client_with_timeout() != 25000) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_unireq_checksum_method_sselistener_on_open() != 44323) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_unireq_checksum_method_sselistener_on_event() != 63842) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_unireq_checksum_method_transferprogress_on_progress() != 58261) {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitSseListener()
     uniffiCallbackInitTransferProgress()
     return InitializationResult.ok
 }()
