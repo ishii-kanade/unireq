@@ -30,6 +30,9 @@ cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
 
 mkdir -p "$OUT_SWIFT_DIR" "$(dirname "$OUT_XCFRAMEWORK")" "$STAGE_DIR/headers"
 cp "$STAGE_DIR/swift/unireq.swift" "$OUT_SWIFT_DIR/unireq.swift"
+if [ -f "$REPO_ROOT/Sources/Unireq/UnireqSseExtensions.swift" ]; then
+  cp "$REPO_ROOT/Sources/Unireq/UnireqSseExtensions.swift" "$OUT_SWIFT_DIR/UnireqSseExtensions.swift"
+fi
 cp "$STAGE_DIR/swift/unireqFFI.h" "$STAGE_DIR/headers/unireqFFI.h"
 cp "$STAGE_DIR/swift/unireqFFI.modulemap" "$STAGE_DIR/headers/module.modulemap"
 

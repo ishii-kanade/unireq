@@ -141,6 +141,41 @@ pub trait TransferProgress: Send + Sync {
     fn on_progress(&self, bytes_transferred: u64, total_bytes: Option<u64>);
 }
 
+/// Single parsed WHATWG Server-Sent Event (`text/event-stream`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SseEvent {
+    /// Event type (`"message"` by default when omitted by the server).
+    pub event: String,
+    /// Reassembled UTF-8 payload (multiple `data:` lines joined with `"\n"`).
+    pub data: String,
+    /// Most recent `Last-Event-ID` value (persists across events per WHATWG §9.2.6).
+    pub id: Option<String>,
+    /// Optional reconnection delay in milliseconds specified via `retry:`.
+    pub retry_ms: Option<u64>,
+}
+
+/// Summary returned when an SSE stream completes cleanly (EOF, early listener stop, or non-2xx status).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SseStreamResult {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub header_entries: Vec<HttpHeader>,
+    pub http_version: HttpProtocol,
+    pub events_delivered: u64,
+    /// Populated when the server returned a non-2xx response (e.g. 401/429 JSON error body)
+    /// instead of a `2xx` event stream.
+    pub non_sse_body: Option<Vec<u8>>,
+}
+
+/// Callback interface receiving incremental Server-Sent Events on the calling FFI thread.
+#[uniffi::export(callback_interface)]
+pub trait SseListener: Send + Sync {
+    /// Invoked once when response headers arrive.
+    fn on_open(&self, status: u16, headers: HashMap<String, String>, http_version: HttpProtocol);
+    /// Invoked for each complete `SseEvent`. Return `true` to continue, or `false` to stop early.
+    fn on_event(&self, event: SseEvent) -> bool;
+}
+
 /// Structured errors returned across UniFFI.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Error)]
 pub enum HttpError {

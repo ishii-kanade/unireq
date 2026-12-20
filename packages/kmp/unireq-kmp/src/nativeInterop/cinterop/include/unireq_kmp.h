@@ -74,10 +74,34 @@ void unireq_kmp_cancel_token_cancel(const UnireqKmpCancelToken *token);
 bool unireq_kmp_cancel_token_is_cancelled(const UnireqKmpCancelToken *token);
 void unireq_kmp_cancel_token_free(UnireqKmpCancelToken *token);
 
+typedef struct {
+    const uint8_t *event_ptr;
+    size_t event_len;
+    const uint8_t *data_ptr;
+    size_t data_len;
+    const uint8_t *id_ptr;
+    size_t id_len;
+    bool has_id;
+    int64_t retry_ms;
+} UnireqKmpSseEvent;
+
+typedef bool (*UnireqKmpSseCallback)(
+    void *user_data,
+    const UnireqKmpSseEvent *event
+);
+
 UnireqKmpResponse *unireq_kmp_client_send(
     const UnireqKmpClient *client,
     const UnireqKmpRequest *request,
     const UnireqKmpCancelToken *cancel_token
+);
+UnireqKmpResponse *unireq_kmp_client_stream_sse(
+    const UnireqKmpClient *client,
+    const UnireqKmpRequest *request,
+    int64_t idle_timeout_ms,
+    const UnireqKmpCancelToken *cancel_token,
+    UnireqKmpSseCallback on_event,
+    void *user_data
 );
 void unireq_kmp_response_free(UnireqKmpResponse *resp);
 

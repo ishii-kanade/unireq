@@ -23,6 +23,8 @@ import uniffi.unireq.HttpMethod
 import uniffi.unireq.HttpProtocol
 import uniffi.unireq.HttpRequest
 import uniffi.unireq.HttpVersionPolicy
+import uniffi.unireq.SseEvent
+import uniffi.unireq.SseListener
 
 @RunWith(AndroidJUnit4::class)
 class MainActivityGraphQlEmulatorTest {
@@ -160,6 +162,52 @@ class MainActivityGraphQlEmulatorTest {
             )
             assertEquals(200, response.status.toInt())
             assertEquals(HttpProtocol.HTTP11, response.httpVersion)
+        }
+    }
+
+    @Test
+    fun streamsSseWithSplitMultibyteUtf8OverTls13OnEmulator() {
+        val caPem = InstrumentationRegistry.getInstrumentation()
+            .targetContext
+            .assets
+            .open(MainActivity.MOCK_ROOT_CA_ASSET)
+            .use { it.readBytes() }
+
+        Client.withCustomRootPem(caPem, 10_000UL).use { client ->
+            val events = mutableListOf<SseEvent>()
+            val result = client.streamSseEvents(
+                request = HttpRequest(
+                    url = MainActivity.DEFAULT_EMULATOR_ENDPOINT.replace("/graphql", "/sse"),
+                    method = HttpMethod.POST,
+                    body = """{"stream":true}""".encodeToByteArray(),
+                ),
+                listener = object : SseListener {
+                    override fun onOpen(
+                        status: UShort,
+                        headers: Map<String, String>,
+                        httpVersion: HttpProtocol,
+                    ) {}
+
+                    override fun onEvent(event: SseEvent): Boolean {
+                        events.add(event)
+                        return true
+                    }
+                },
+                idleTimeoutMs = 5_000UL,
+                token = null,
+            )
+
+            assertEquals(200, result.status.toInt())
+            assertEquals(HttpProtocol.HTTP11, result.httpVersion)
+            assertEquals(3UL, result.eventsDelivered)
+            assertEquals(3, events.size)
+            assertEquals("delta", events[0].event)
+            assertEquals("こんにちは🚀unireq", events[0].data)
+            assertEquals("sse-1", events[0].id)
+            assertEquals(1500UL, events[0].retryMs)
+            assertEquals("line-1\nline-2", events[1].data)
+            assertEquals("done", events[2].event)
+            assertEquals("[DONE]", events[2].data)
         }
     }
 }

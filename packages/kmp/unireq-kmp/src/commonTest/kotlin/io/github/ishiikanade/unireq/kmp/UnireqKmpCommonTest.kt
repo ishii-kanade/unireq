@@ -2,6 +2,7 @@ package io.github.ishiikanade.unireq.kmp
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.test.Test
@@ -72,6 +73,23 @@ class UnireqKmpCommonTest {
                 assertEquals(4_000L, client.defaultTimeoutMs)
                 assertFailsWith<UnireqException.InsecureUrl> {
                     client.send(HttpRequest(url = "http://example.com/policy-check"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sseFlowRejectsPlaintextHttpAndHandlesPreCancelledCoroutine() = runTest {
+        UnireqClient.withTimeout(5_000L).use { client ->
+            val err = assertFailsWith<UnireqException.InsecureUrl> {
+                client.streamSse(HttpRequest(url = "http://example.com/sse")).collect()
+            }
+            assertTrue(err.reason.contains("https://"), "Expected https:// reason, got: ${err.reason}")
+
+            val cancelledJob = Job().apply { cancel() }
+            assertFailsWith<CancellationException> {
+                withContext(cancelledJob) {
+                    client.streamSse(HttpRequest(url = "https://localhost:1/sse")).collect()
                 }
             }
         }

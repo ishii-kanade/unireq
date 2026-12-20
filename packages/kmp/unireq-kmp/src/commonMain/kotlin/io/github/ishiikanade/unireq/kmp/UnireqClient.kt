@@ -1,16 +1,26 @@
 package io.github.ishiikanade.unireq.kmp
 
+import kotlinx.coroutines.flow.Flow
+
 /**
  * First-party Kotlin Multiplatform (`commonMain`) client backed by the single Rust TLS 1.3
  * `unireq` core on both Android (UniFFI AAR) and iOS (Kotlin/Native `cinterop` static library).
  *
- * Every [send] call executes off the main thread on `Dispatchers.IO` and wires Kotlin coroutine
- * cancellation directly to the native Rust `CancellationToken` for prompt socket abort.
+ * Every [send] and [streamSse] call executes off the main thread on `Dispatchers.IO` and wires
+ * Kotlin coroutine cancellation directly to the native Rust `CancellationToken`.
  */
 expect class UnireqClient() : AutoCloseable {
     val defaultTimeoutMs: Long
 
     suspend fun send(request: HttpRequest): HttpResponse
+
+    /**
+     * Streams WHATWG Server-Sent Events (`text/event-stream`) over HTTP/1.1, HTTP/2, or HTTP/3 (QUIC).
+     *
+     * Cancelling collection (e.g. via `.take(n)` or cancelling the collecting coroutine) aborts
+     * only the individual stream (`RST_STREAM` / `STOP_SENDING`) while preserving pooled connections.
+     */
+    fun streamSse(request: HttpRequest, idleTimeoutMs: Long? = null): Flow<SseEvent>
 
     override fun close()
 

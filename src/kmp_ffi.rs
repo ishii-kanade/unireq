@@ -5,6 +5,7 @@
 //! redirect policy, and cooperative cancellation delegate directly to `crate::Client`.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::ptr;
 use std::slice;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use crate::tls::{
 };
 use crate::types::{
     ClientOptions, HttpError, HttpHeader, HttpMethod, HttpProtocol, HttpRequest, HttpVersionPolicy,
+    SseEvent, SseListener,
 };
 
 /// Opaque client handle owned by Kotlin/Native and freed via `unireq_kmp_client_free`.
@@ -99,6 +101,25 @@ pub struct UnireqKmpResponse {
     /// Negotiated wire protocol: `0`=Http11, `1`=Http2, `2`=Http3.
     pub http_version: u8,
 }
+
+/// C-compatible Server-Sent Event passed synchronously to `UnireqKmpSseCallback`.
+#[repr(C)]
+pub struct UnireqKmpSseEvent {
+    pub event_ptr: *const u8,
+    pub event_len: usize,
+    pub data_ptr: *const u8,
+    pub data_len: usize,
+    pub id_ptr: *const u8,
+    pub id_len: usize,
+    pub has_id: bool,
+    /// Reconnection delay in milliseconds (`< 0` if unset).
+    pub retry_ms: i64,
+}
+
+/// Callback invoked synchronously on the calling thread for each parsed `SseEvent`.
+/// Return `true` to continue streaming or `false` to stop early.
+pub type UnireqKmpSseCallback =
+    Option<unsafe extern "C" fn(user_data: *mut c_void, event: *const UnireqKmpSseEvent) -> bool>;
 
 const ERR_NONE: u8 = 0;
 const ERR_INSECURE_URL: u8 = 1;
@@ -557,6 +578,150 @@ pub unsafe extern "C" fn unireq_kmp_response_free(resp: *mut UnireqKmpResponse) 
             free_raw_bytes(boxed.body_ptr, boxed.body_len);
             free_raw_bytes(boxed.error_reason_ptr, boxed.error_reason_len);
         }
+    }
+}
+
+struct KmpSseListenerBridge {
+    callback: UnireqKmpSseCallback,
+    user_data_addr: usize,
+}
+
+impl SseListener for KmpSseListenerBridge {
+    fn on_open(&self, _status: u16, _headers: HashMap<String, String>, _http_version: HttpProtocol) {}
+
+    fn on_event(&self, event: SseEvent) -> bool {
+        let Some(cb) = self.callback else {
+            return true;
+        };
+        let event_bytes = event.event.as_bytes();
+        let data_bytes = event.data.as_bytes();
+        let (id_ptr, id_len, has_id) = match event.id.as_ref() {
+            Some(id) => {
+                let bytes = id.as_bytes();
+                let ptr = if bytes.is_empty() {
+                    ptr::null()
+                } else {
+                    bytes.as_ptr()
+                };
+                (ptr, bytes.len(), true)
+            }
+            None => (ptr::null(), 0, false),
+        };
+        let c_event = UnireqKmpSseEvent {
+            event_ptr: if event_bytes.is_empty() {
+                ptr::null()
+            } else {
+                event_bytes.as_ptr()
+            },
+            event_len: event_bytes.len(),
+            data_ptr: if data_bytes.is_empty() {
+                ptr::null()
+            } else {
+                data_bytes.as_ptr()
+            },
+            data_len: data_bytes.len(),
+            id_ptr,
+            id_len,
+            has_id,
+            retry_ms: event
+                .retry_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .unwrap_or(-1),
+        };
+        unsafe { cb(self.user_data_addr as *mut c_void, &c_event) }
+    }
+}
+
+/// Streams Server-Sent Events synchronously on the calling thread, invoking `on_event` for each
+/// parsed WHATWG event. Returns a `UnireqKmpResponse` carrying status, headers, negotiated HTTP
+/// version, optional non-2xx body, or typed error details.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unireq_kmp_client_stream_sse(
+    client: *const UnireqKmpClient,
+    request: *const UnireqKmpRequest,
+    idle_timeout_ms: i64,
+    cancel_token: *const UnireqKmpCancelToken,
+    on_event: UnireqKmpSseCallback,
+    user_data: *mut c_void,
+) -> *mut UnireqKmpResponse {
+    if client.is_null() || request.is_null() {
+        return response_err(HttpError::NetworkError {
+            reason: "null client or request pointer".to_string(),
+        });
+    }
+
+    let client_ref = unsafe { &(&*client).inner };
+    let req_ref = unsafe { &*request };
+
+    let url_bytes = unsafe { read_slice(req_ref.url_ptr, req_ref.url_len) };
+    let url = match std::str::from_utf8(url_bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            return response_err(HttpError::InvalidUrl {
+                reason: "URL is not valid UTF-8".to_string(),
+            });
+        }
+    };
+
+    let method = match method_from_code(req_ref.method) {
+        Ok(m) => m,
+        Err(err) => return response_err(err),
+    };
+
+    let headers_blob = unsafe { read_slice(req_ref.headers_blob_ptr, req_ref.headers_blob_len) };
+    let headers = match decode_headers_blob(headers_blob) {
+        Ok(h) => h,
+        Err(err) => return response_err(err),
+    };
+
+    let body = if req_ref.has_body {
+        Some(unsafe { read_slice(req_ref.body_ptr, req_ref.body_len) }.to_vec())
+    } else {
+        None
+    };
+
+    let http_req = HttpRequest {
+        url,
+        method,
+        headers,
+        body,
+        timeout_ms: (req_ref.timeout_ms >= 0).then_some(req_ref.timeout_ms as u64),
+    };
+
+    let token = if !cancel_token.is_null() {
+        Some(unsafe { Arc::clone(&(&*cancel_token).inner) })
+    } else {
+        None
+    };
+
+    let idle_opt = (idle_timeout_ms > 0).then_some(idle_timeout_ms as u64);
+    let listener = Box::new(KmpSseListenerBridge {
+        callback: on_event,
+        user_data_addr: user_data as usize,
+    });
+
+    match client_ref.stream_sse_events(http_req, listener, idle_opt, token) {
+        Ok(res) => {
+            let headers_bytes = encode_header_entries(&res.header_entries);
+            let (headers_blob_ptr, headers_blob_len) = into_raw_bytes(headers_bytes);
+            let (body_ptr, body_len) = match res.non_sse_body {
+                Some(b) => into_raw_bytes(b),
+                None => (ptr::null_mut(), 0),
+            };
+            Box::into_raw(Box::new(UnireqKmpResponse {
+                error_kind: ERR_NONE,
+                status: res.status,
+                limit_bytes: 0,
+                headers_blob_ptr,
+                headers_blob_len,
+                body_ptr,
+                body_len,
+                error_reason_ptr: ptr::null_mut(),
+                error_reason_len: 0,
+                http_version: protocol_to_code(res.http_version),
+            }))
+        }
+        Err(err) => response_err(err),
     }
 }
 

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderName, HeaderValue, LOCATION,
-    PROXY_AUTHORIZATION, TRANSFER_ENCODING, USER_AGENT,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderName,
+    HeaderValue, LOCATION, PROXY_AUTHORIZATION, TRANSFER_ENCODING, USER_AGENT,
 };
 use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
@@ -27,14 +27,15 @@ use tokio::time::Instant;
 
 use crate::cancel::CancellationToken;
 use crate::h3_client::{H3ResponseStream, H3Transport, recv_h3_chunk, strip_ipv6_brackets};
-use crate::runtime::block_on_runtime;
+use crate::runtime::{block_on_runtime, shared_runtime};
+use crate::sse::SseParser;
 use crate::tls::{
     CertVerifierSource, ClientIdentity, build_tls13_client_config, parse_client_identity_pem,
     parse_root_store_from_pem, parse_spki_pins,
 };
 use crate::types::{
     ClientOptions, DownloadResult, HttpError, HttpHeader, HttpProtocol, HttpRequest, HttpResponse,
-    HttpVersionPolicy, TransferProgress,
+    HttpVersionPolicy, SseEvent, SseListener, SseStreamResult, TransferProgress,
 };
 
 /// Default total request timeout (30 seconds).
@@ -1051,6 +1052,203 @@ impl ClientInner {
             http_version,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_sse_producer(
+        self: Arc<Self>,
+        uri: Uri,
+        method: Method,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        payload: UploadPayload,
+        connect_timeout_ms: u64,
+        idle_timeout_ms: u64,
+        caller_token: Option<Arc<CancellationToken>>,
+        internal_abort: Arc<CancellationToken>,
+        tx: std::sync::mpsc::SyncSender<SseChannelMsg>,
+    ) {
+        let open_res = race_with_dual_cancel(
+            self.execute_with_redirects(
+                uri,
+                method,
+                headers,
+                payload,
+                connect_timeout_ms,
+                caller_token.as_deref(),
+            ),
+            caller_token.as_deref(),
+            &internal_abort,
+            "SSE request cancelled during connect",
+        )
+        .await;
+
+        let (mut response, connect_deadline) = match open_res {
+            Ok(pair) => pair,
+            Err(SseAbortOrErr::ListenerStopped) => return,
+            Err(SseAbortOrErr::Error(err)) => {
+                let _ = send_sse_channel_msg(&tx, SseChannelMsg::Err(err)).await;
+                return;
+            }
+        };
+
+        let status = response.status().as_u16();
+        let http_version = response.http_version();
+        let (resp_headers, header_entries) = extract_response_headers(response.headers());
+
+        if !send_sse_channel_msg(
+            &tx,
+            SseChannelMsg::Open {
+                status,
+                headers: resp_headers,
+                header_entries,
+                http_version,
+            },
+        )
+        .await
+        {
+            return;
+        }
+
+        // Preserve non-2xx error payload (e.g. 401/429 JSON error from an LLM API).
+        if !(200..300).contains(&status) {
+            let body_res = race_with_dual_cancel(
+                self.read_body_to_vec(&mut response, connect_deadline, caller_token.as_deref()),
+                caller_token.as_deref(),
+                &internal_abort,
+                "SSE error response cancelled",
+            )
+            .await;
+            match body_res {
+                Ok(body) => {
+                    let _ = send_sse_channel_msg(&tx, SseChannelMsg::Non2xx(body)).await;
+                }
+                Err(SseAbortOrErr::ListenerStopped) => {}
+                Err(SseAbortOrErr::Error(err)) => {
+                    let _ = send_sse_channel_msg(&tx, SseChannelMsg::Err(err)).await;
+                }
+            }
+            return;
+        }
+
+        let mut parser = SseParser::new(self.max_response_body_bytes);
+        let mut parsed_batch = Vec::new();
+        let idle_duration = Duration::from_millis(idle_timeout_ms);
+
+        loop {
+            let chunk_deadline = Instant::now() + idle_duration;
+            let next = race_with_dual_cancel(
+                race_with_deadline_and_cancel(
+                    response.next_data_chunk(),
+                    chunk_deadline,
+                    caller_token.as_deref(),
+                    "SSE stream cancelled",
+                ),
+                caller_token.as_deref(),
+                &internal_abort,
+                "SSE stream cancelled",
+            )
+            .await;
+
+            let data = match next {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    let _ = send_sse_channel_msg(&tx, SseChannelMsg::Eof).await;
+                    return;
+                }
+                Err(SseAbortOrErr::ListenerStopped) => return,
+                Err(SseAbortOrErr::Error(err)) => {
+                    let _ = send_sse_channel_msg(&tx, SseChannelMsg::Err(err)).await;
+                    return;
+                }
+            };
+
+            parsed_batch.clear();
+            if let Err(err) = parser.feed(&data, &mut parsed_batch) {
+                let _ = send_sse_channel_msg(&tx, SseChannelMsg::Err(err)).await;
+                return;
+            }
+
+            for event in parsed_batch.drain(..) {
+                if !send_sse_channel_msg(&tx, SseChannelMsg::Event(event)).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn send_sse_channel_msg(
+    tx: &std::sync::mpsc::SyncSender<SseChannelMsg>,
+    msg: SseChannelMsg,
+) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        Err(std::sync::mpsc::TrySendError::Full(pending)) => {
+            let tx_bg = tx.clone();
+            tokio::task::spawn_blocking(move || tx_bg.send(pending).is_ok())
+                .await
+                .unwrap_or(false)
+        }
+    }
+}
+
+enum SseChannelMsg {
+    Open {
+        status: u16,
+        headers: HashMap<String, String>,
+        header_entries: Vec<HttpHeader>,
+        http_version: HttpProtocol,
+    },
+    Event(SseEvent),
+    Non2xx(Vec<u8>),
+    Eof,
+    Err(HttpError),
+}
+
+enum SseAbortOrErr {
+    ListenerStopped,
+    Error(HttpError),
+}
+
+async fn race_with_dual_cancel<F, T>(
+    fut: F,
+    caller_token: Option<&CancellationToken>,
+    internal_abort: &CancellationToken,
+    cancel_msg: &'static str,
+) -> Result<T, SseAbortOrErr>
+where
+    F: std::future::Future<Output = Result<T, HttpError>>,
+{
+    if internal_abort.is_cancelled() {
+        return Err(SseAbortOrErr::ListenerStopped);
+    }
+    if let Some(tok) = caller_token
+        && tok.is_cancelled()
+    {
+        return Err(SseAbortOrErr::Error(HttpError::Cancelled {
+            reason: cancel_msg.to_string(),
+        }));
+    }
+
+    match caller_token {
+        Some(tok) => {
+            tokio::select! {
+                biased;
+                _ = internal_abort.cancelled() => Err(SseAbortOrErr::ListenerStopped),
+                _ = tok.cancelled() => Err(SseAbortOrErr::Error(HttpError::Cancelled {
+                    reason: cancel_msg.to_string(),
+                })),
+                res = fut => res.map_err(SseAbortOrErr::Error),
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                _ = internal_abort.cancelled() => Err(SseAbortOrErr::ListenerStopped),
+                res = fut => res.map_err(SseAbortOrErr::Error),
+            }
+        }
+    }
 }
 
 /// Connection-pooled, multiplexed HTTPS client enforcing TLS 1.3 across HTTP/1.1,
@@ -1362,6 +1560,171 @@ impl Client {
             inner
                 .upload_from_file_async(request, source_path, progress_arc)
                 .await
+        })
+    }
+
+    /// Streams WHATWG Server-Sent Events (`text/event-stream`) over HTTP/1.1, HTTP/2, or HTTP/3 (QUIC).
+    ///
+    /// - Reassembles multi-byte UTF-8 characters and `\r\n`/`\r`/`\n` sequences across arbitrary packet boundaries.
+    /// - Resets `idle_timeout_ms` on every incoming chunk (including `: keep-alive` comments) so long-lived
+    ///   LLM or push streams do not hit whole-request timeout ceilings.
+    /// - Invokes `listener.on_open` and `listener.on_event` synchronously on the calling FFI thread with
+    ///   bounded backpressure. Returning `false` from `on_event` cleanly aborts only this stream
+    ///   (`RST_STREAM` on HTTP/2, `STOP_SENDING` on HTTP/3) while preserving the pooled connection.
+    pub fn stream_sse_events(
+        &self,
+        request: HttpRequest,
+        listener: Box<dyn SseListener>,
+        idle_timeout_ms: Option<u64>,
+        token: Option<Arc<CancellationToken>>,
+    ) -> Result<SseStreamResult, HttpError> {
+        if let Some(ref tok) = token
+            && tok.is_cancelled()
+        {
+            return Err(HttpError::Cancelled {
+                reason: "SSE request was cancelled before execution".to_string(),
+            });
+        }
+
+        let uri = validate_https_url(&request.url)?;
+        let mut validated_headers = validate_headers(&request.headers)?;
+
+        let has_accept = validated_headers.iter().any(|(name, _)| *name == ACCEPT);
+        if !has_accept {
+            validated_headers.push((ACCEPT, HeaderValue::from_static("text/event-stream")));
+        }
+        let has_cache_control = validated_headers
+            .iter()
+            .any(|(name, _)| *name == CACHE_CONTROL);
+        if !has_cache_control {
+            validated_headers.push((CACHE_CONTROL, HeaderValue::from_static("no-cache")));
+        }
+
+        let connect_timeout_ms = request.timeout_ms.unwrap_or(self.inner.default_timeout_ms);
+        if connect_timeout_ms == 0 {
+            return Err(HttpError::Timeout {
+                reason: "SSE connect timeout is 0ms".to_string(),
+            });
+        }
+
+        let effective_idle_ms = idle_timeout_ms
+            .or(self.inner.read_timeout_ms)
+            .or(request.timeout_ms)
+            .unwrap_or(self.inner.default_timeout_ms);
+        if effective_idle_ms == 0 {
+            return Err(HttpError::Timeout {
+                reason: "SSE idle timeout is 0ms".to_string(),
+            });
+        }
+
+        let method = request.method.as_http_method();
+        let payload = if let Some(body_bytes) = request.body {
+            UploadPayload::InMemory(Bytes::from(body_bytes))
+        } else if request.method.expects_body_by_default() {
+            UploadPayload::InMemory(Bytes::new())
+        } else {
+            UploadPayload::None
+        };
+
+        let internal_abort = CancellationToken::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SseChannelMsg>(32);
+
+        let inner = Arc::clone(&self.inner);
+        let producer_caller_token = token.clone();
+        let producer_abort = Arc::clone(&internal_abort);
+        shared_runtime().spawn(async move {
+            inner
+                .run_sse_producer(
+                    uri,
+                    method,
+                    validated_headers,
+                    payload,
+                    connect_timeout_ms,
+                    effective_idle_ms,
+                    producer_caller_token,
+                    producer_abort,
+                    tx,
+                )
+                .await;
+        });
+
+        type SseOpenMeta = (u16, HashMap<String, String>, Vec<HttpHeader>, HttpProtocol);
+        let mut open_meta: Option<SseOpenMeta> = None;
+        let mut events_delivered: u64 = 0;
+
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                SseChannelMsg::Open {
+                    status,
+                    headers,
+                    header_entries,
+                    http_version,
+                } => {
+                    listener.on_open(status, headers.clone(), http_version);
+                    open_meta = Some((status, headers, header_entries, http_version));
+                }
+                SseChannelMsg::Event(event) => {
+                    events_delivered = events_delivered.saturating_add(1);
+                    if !listener.on_event(event) {
+                        internal_abort.cancel();
+                        drop(rx);
+                        let (status, headers, header_entries, http_version) = open_meta
+                            .unwrap_or((200, HashMap::new(), Vec::new(), HttpProtocol::Http11));
+                        return Ok(SseStreamResult {
+                            status,
+                            headers,
+                            header_entries,
+                            http_version,
+                            events_delivered,
+                            non_sse_body: None,
+                        });
+                    }
+                }
+                SseChannelMsg::Non2xx(body) => {
+                    let (status, headers, header_entries, http_version) = open_meta
+                        .unwrap_or((500, HashMap::new(), Vec::new(), HttpProtocol::Http11));
+                    return Ok(SseStreamResult {
+                        status,
+                        headers,
+                        header_entries,
+                        http_version,
+                        events_delivered: 0,
+                        non_sse_body: Some(body),
+                    });
+                }
+                SseChannelMsg::Eof => {
+                    let (status, headers, header_entries, http_version) = open_meta
+                        .unwrap_or((200, HashMap::new(), Vec::new(), HttpProtocol::Http11));
+                    return Ok(SseStreamResult {
+                        status,
+                        headers,
+                        header_entries,
+                        http_version,
+                        events_delivered,
+                        non_sse_body: None,
+                    });
+                }
+                SseChannelMsg::Err(err) => {
+                    return Err(err);
+                }
+            }
+        }
+
+        if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(HttpError::Cancelled {
+                reason: "SSE stream cancelled".to_string(),
+            });
+        }
+
+        let (status, headers, header_entries, http_version) =
+            open_meta.unwrap_or((200, HashMap::new(), Vec::new(), HttpProtocol::Http11));
+        Ok(SseStreamResult {
+            status,
+            headers,
+            header_entries,
+            http_version,
+            events_delivered,
+            non_sse_body: None,
         })
     }
 }

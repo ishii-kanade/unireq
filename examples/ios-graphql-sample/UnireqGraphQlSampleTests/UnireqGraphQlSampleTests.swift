@@ -109,4 +109,32 @@ final class UnireqGraphQlSampleTests: XCTestCase {
         XCTAssertEqual(response.status, 200)
         XCTAssertEqual(response.httpVersion, .http11)
     }
+
+    func testStreamsSseAsyncSequenceWithSplitUtf8OnSimulator() async throws {
+        guard let certUrl = Bundle.main.url(forResource: "mock_root_ca", withExtension: "pem") else {
+            XCTFail("mock_root_ca.pem was not bundled into UnireqGraphQlSample.app")
+            return
+        }
+        let caPem = try Data(contentsOf: certUrl)
+        let client = try Client.withCustomRootPem(rootCaPem: caPem, defaultTimeoutMs: 10_000)
+        let sseUrl = GraphQlRepository.defaultSimulatorEndpoint
+            .replacingOccurrences(of: "/graphql", with: "/sse")
+
+        var events: [SseEvent] = []
+        for try await event in client.streamSse(
+            request: HttpRequest(url: sseUrl, method: .post, body: Data("{\"stream\":true}".utf8))
+        ) {
+            events.append(event)
+        }
+
+        XCTAssertEqual(events.count, 3)
+        XCTAssertEqual(events[0].event, "delta")
+        XCTAssertEqual(events[0].data, "こんにちは🚀unireq")
+        XCTAssertEqual(events[0].id, "sse-1")
+        XCTAssertEqual(events[0].retryMs, 1500)
+        XCTAssertEqual(events[1].event, "message")
+        XCTAssertEqual(events[1].data, "line-1\nline-2")
+        XCTAssertEqual(events[2].event, "done")
+        XCTAssertEqual(events[2].data, "[DONE]")
+    }
 }

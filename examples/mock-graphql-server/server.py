@@ -7,6 +7,7 @@ import argparse
 import json
 import ssl
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -45,6 +46,34 @@ class GraphQlHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_sse_stream(self) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Mock-Tls-Version", self.connection.version() or "unknown")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        # 1. Keep-alive comment (ignored by WHATWG parser, resets client idle timeout)
+        self.wfile.write(b": keep-alive\r\n\r\n")
+        self.wfile.flush()
+
+        # 2. Split multi-byte Japanese & 4-byte emoji UTF-8 across two separate TLS records
+        full_evt = "event: delta\r\nid: sse-1\r\nretry: 1500\r\ndata: こんにちは🚀unireq\r\n\r\n".encode("utf-8")
+        split_idx = len(b"event: delta\r\nid: sse-1\r\nretry: 1500\r\ndata: ") + 2
+        self.wfile.write(full_evt[:split_idx])
+        self.wfile.flush()
+        time.sleep(0.02)
+        self.wfile.write(full_evt[split_idx:])
+        self.wfile.flush()
+
+        # 3. Multi-line data event + terminal done event
+        self.wfile.write(b"data: line-1\ndata: line-2\n\n")
+        self.wfile.flush()
+        self.wfile.write(b"event: done\ndata: [DONE]\n\n")
+        self.wfile.flush()
+
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
             self._send_json(
@@ -55,9 +84,18 @@ class GraphQlHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if self.path == "/sse":
+            self._send_sse_stream()
+            return
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/sse":
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > 0:
+                _ = self.rfile.read(content_length)
+            self._send_sse_stream()
+            return
         if self.path != "/graphql":
             self._send_json(404, {"error": "not found"})
             return
