@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "SemVer version without 'v' prefix (e.g. 0.3.0)"
+        description: "SemVer version without 'v' prefix (e.g. 0.4.0)"
         required: true
-        default: "0.3.0"
+        default: "0.4.0"
 
 permissions:
   contents: write
@@ -454,7 +454,11 @@ jobs:
             --notes "$(cat <<EOF
           ## unireq ${VERSION}
 
-          TLS 1.3-only unified HTTP/1.1, HTTP/2 & HTTP/3 (QUIC) client core for iOS (Swift), macOS, Android, and KMP built with Rust + UniFFI.
+          TLS 1.3-only unified HTTP/1.1, HTTP/2, HTTP/3 (QUIC) & Server-Sent Events (SSE) streaming client core for iOS (Swift), macOS, Android, and KMP built with Rust + UniFFI.
+
+          ### What's New in ${VERSION}
+          - **Zero-Dependency WHATWG Server-Sent Events (`text/event-stream`) Streaming**: Byte-level incremental parser in Rust with split UTF-8 / CRLF / BOM reassembly, heartbeat idle-timeout resets, and clean per-stream HTTP/2 (`RST_STREAM`) & HTTP/3 (`STOP_SENDING`) cancellation.
+          - **Ergonomic Mobile Streaming APIs**: Swift `AsyncThrowingStream<SseEvent, Error>` (`client.streamSse(...)`), Kotlin Multiplatform `commonMain` `Flow<SseEvent>` (`client.streamSse(...)`), and UniFFI `SseListener` (`stream_sse_events`).
 
           ### iOS / macOS (Swift Package Manager)
           \`\`\`swift
@@ -559,7 +563,7 @@ jobs:
               _ = try client.send(request: HttpRequest(url: "http://example.com", method: .get))
               fatalError("Expected HttpError.InsecureUrl")
           } catch HttpError.InsecureUrl(let reason) {
-              print("SwiftPM check 1/2 PASSED: rejected http:// -> \(reason)")
+              print("SwiftPM check 1/3 PASSED: rejected http:// -> \(reason)")
           }
 
           let h3Client = Client.withOptions(options: ClientOptions(timeoutMs: 12_000, httpVersionPolicy: .http3Preferred))
@@ -569,8 +573,26 @@ jobs:
               _ = try Client.withCustomRootPem(rootCaPem: Data("invalid-pem".utf8), defaultTimeoutMs: 5_000)
               fatalError("Expected HttpError.TlsError")
           } catch HttpError.TlsError(let reason) {
-              print("SwiftPM check 2/2 PASSED: rejected invalid PEM -> \(reason)")
+              print("SwiftPM check 2/3 PASSED: rejected invalid PEM -> \(reason)")
           }
+
+          let sseSem = DispatchSemaphore(value: 0)
+          Task {
+              do {
+                  for try await _ in client.streamSse(
+                      request: HttpRequest(url: "http://example.com/sse", method: .get)
+                  ) {
+                      fatalError("Expected HttpError.InsecureUrl for SSE stream")
+                  }
+                  fatalError("Expected SSE stream to throw HttpError.InsecureUrl")
+              } catch HttpError.InsecureUrl(let reason) {
+                  print("SwiftPM check 3/3 PASSED: SSE rejected http:// -> \(reason)")
+              } catch {
+                  fatalError("Unexpected SSE error: \(error)")
+              }
+              sseSem.signal()
+          }
+          precondition(sseSem.wait(timeout: .now() + 10) == .success, "SSE check timed out")
 
           print("SwiftPM external consumer check PASSED!")
           EOF

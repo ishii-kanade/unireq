@@ -8,7 +8,7 @@ plugins {
     signing
 }
 
-val libVersion = providers.gradleProperty("unireqVersion").getOrElse("0.3.0")
+val libVersion = providers.gradleProperty("unireqVersion").getOrElse("0.4.0")
 val androidDepVersion = providers.gradleProperty("unireqAndroidVersion").getOrElse(libVersion)
 val simDevice = providers.gradleProperty("unireqIosSimDevice").orNull
 val rustTargetDir = providers.gradleProperty("unireqRustTargetDir")
@@ -102,7 +102,7 @@ publishing {
     publications.withType<MavenPublication>().configureEach {
         pom {
             name.set("unireq-kmp")
-            description.set("First-party Kotlin Multiplatform (commonMain) wrapper for unireq — TLS 1.3-only unified HTTP/1.1, HTTP/2 & HTTP/3 (QUIC) client core built with Rust + UniFFI")
+            description.set("First-party Kotlin Multiplatform (commonMain) wrapper for unireq — TLS 1.3-only unified HTTP/1.1, HTTP/2, HTTP/3 (QUIC) & SSE streaming client core built with Rust + UniFFI")
             url.set("https://github.com/ishii-kanade/unireq")
             licenses {
                 license {

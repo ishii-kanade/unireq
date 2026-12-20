@@ -133,8 +133,8 @@ jobs:
           mkdir -p packages/android/unireq/src/main/jniLibs packages/android/unireq/src/main/java
           cp -R examples/android-graphql-sample/app/src/main/jniLibs/* packages/android/unireq/src/main/jniLibs/
           cp -R examples/android-graphql-sample/app/src/main/java/uniffi packages/android/unireq/src/main/java/
-          gradle -p packages/android -PunireqVersion=0.3.0-ci publishReleasePublicationToStagingRepository --no-daemon
-          gradle -p packages/kmp -PunireqVersion=0.3.0-ci :unireq-kmp:compileReleaseKotlinAndroid --no-daemon --stacktrace
+          gradle -p packages/android -PunireqVersion=0.4.0-ci publishReleasePublicationToStagingRepository --no-daemon
+          gradle -p packages/kmp -PunireqVersion=0.4.0-ci :unireq-kmp:compileReleaseKotlinAndroid --no-daemon --stacktrace
 
   ios-simulator-e2e:
     name: iOS Simulator TLS 1.3 GraphQL E2E

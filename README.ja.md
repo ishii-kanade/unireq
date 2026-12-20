@@ -11,7 +11,7 @@
 
 [English](README.md) | **日本語**
 
-**iOS (Swift)・macOS・Android (Kotlin)・Kotlin Multiplatform (KMP) から共通利用できる、TLS 1.3 専用・HTTP/1.1 / HTTP/2 / HTTP/3 (QUIC) 統合 HTTPS クライアントコア**
+**iOS (Swift)・macOS・Android (Kotlin)・Kotlin Multiplatform (KMP) から共通利用できる、TLS 1.3 専用・HTTP/1.1 / HTTP/2 / HTTP/3 (QUIC) & Server-Sent Events (SSE) 統合 HTTPS クライアントコア**
 
 > **名前の由来**: **Uni**fied **Req**uest（iOS / Android / KMP 横断で通信コアとセキュリティ挙動を 1 つに統一する）から名付けました。
 
@@ -29,20 +29,21 @@ KMP（Kotlin Multiplatform）やクロスプラットフォームのモバイル
 
 **`unireq`** はこの課題を解決するため、**「HTTPS (TLS 1.3) の HTTP/1.1・HTTP/2・HTTP/3 (QUIC) 通信コアだけを 1 つの軽量な Rust ライブラリ（UniFFI / KMP `cinterop`）に統一する」**アプローチをとっています。
 
-- **HTTP/1.1・HTTP/2・HTTP/3 (QUIC) 多重化を約 2.33 MiB に凝縮**: Rust 内部の共有 `tokio` ランタイムで `hyper`（ALPN `"h2"` / `"http/1.1"`）と `quinn` + `h3`（QUIC / UDP + ALPN `"h3"`）を多重化しつつ、呼び出し側（Swift `Task.detached` / Kotlin `Dispatchers.IO` / KMP `suspend`）はシンプルな同期/中断対応 FFI のまま利用できます。
+- **HTTP/1.1・HTTP/2・HTTP/3 (QUIC) 多重化 & SSE ストリーミングを約 2.36 MiB に凝縮**: Rust 内部の共有 `tokio` ランタイムで `hyper`（ALPN `"h2"` / `"http/1.1"`）と `quinn` + `h3`（QUIC / UDP + ALPN `"h3"`）を多重化しつつ、呼び出し側（Swift `Task.detached` / Kotlin `Dispatchers.IO` / KMP `suspend`）はシンプルな同期/中断対応 FFI のまま利用できます。
+- **ゼロ依存 WHATWG Server-Sent Events (`text/event-stream`) バイト単位パーサー**: パケット境界で分断されたマルチバイト UTF-8（日本語・絵文字）・CRLF・BOM を Rust 側で安全に再構成し、Swift の `AsyncThrowingStream<SseEvent, Error>` および KMP の `Flow<SseEvent>` としてそのまま扱えます。ハートビート受信ごとのアイドルタイムアウトリセットや、早期離脱時の単一ストリームキャンセル（HTTP/2 `RST_STREAM` / HTTP/3 `STOP_SENDING`）にも対応しています。
 - **`Alt-Svc` 自動アップグレード & UDP 遮断時の高速 TCP フォールバック**: `Auto` ポリシーでは `Alt-Svc: h3=":port"` を学習して自動的に HTTP/3 へ昇格し、`Http3Preferred` ポリシーでは Happy Eyeballs（IPv6/IPv4 並列接続）で QUIC を優先試行しつつ、企業 Wi-Fi 等で UDP 443 が遮断されている場合は即座に TCP（HTTP/2 / HTTP/1.1）へ自動フォールバック（60秒クールダウン付き）します。なお、証明書エラーや SPKI ピン不一致（`TlsError`）時はセキュリティ保護のためフォールバックせず即座にエラーを返します。
 - **シリアライザ不使用 (`serde`-free ランタイム)**: Rust 側は `Vec<u8>`（`ByteArray` / `Data`）の送受信と 64 KiB チャンクのファイルストリーミングのみを担当し、JSON / GraphQL / Protobuf 等の変換は呼び出し側の Kotlin / Swift に任せます。
 
 ### 比較表
 
-| 項目 | Ktor (OkHttp + Darwin) | `reqwest` + UniFFI | **`unireq` (v0.3.0)** |
+| 項目 | Ktor (OkHttp + Darwin) | `reqwest` + UniFFI | **`unireq` (v0.4.0)** |
 | --- | --- | --- | --- |
 | 実体エンジン | OS ごとに別エンジン | Rust 単一コア | **Rust 単一コア (`hyper` + `quinn` + `h3` + `rustls`)** |
-| 対応プロトコル | OS 依存 | H1 / H2（H3 は不安定） | **HTTP/1.1 + HTTP/2 + HTTP/3 (QUIC)（`Alt-Svc` & TCP 自動フォールバック）** |
+| 対応プロトコル | OS 依存 | H1 / H2（H3 は不安定） | **HTTP/1.1 + HTTP/2 + HTTP/3 (QUIC) + WHATWG SSE（`Alt-Svc` & TCP 自動フォールバック）** |
 | TLS 1.3 強制 | OS 設定・エンジン依存 | 設定次第（既定では TLS 1.2 も有効） | **コンパイル時＋実行時で TCP・QUIC とも TLS 1.3 のみ強制** |
 | 証明書検証・ピン留め・mTLS | OS ごとに個別実装が必要 | Rust 側で統一可能 | **H1/H2/H3 共通 API（OS ネイティブ検証 / Root CA / SPKI SHA-256 + バックアップピン / mTLS）** |
-| シリアライズ依存 | 任意 | `serde` 等が入りがち | **ゼロ（`serde`-free 生バイト列 + 64 KiB ファイルストリーミング）** |
-| バイナリサイズ実測 | — | 約 5〜10 MiB 超 | **約 2.33 MiB（stripped `libunireq.dylib`）・Android 16 KB ページ対応** |
+| シリアライズ依存 | 任意 | `serde` 等が入りがち | **ゼロ（`serde`-free 生バイト列 + WHATWG SSE + 64 KiB ファイルストリーミング）** |
+| バイナリサイズ実測 | — | 約 5〜10 MiB 超 | **約 2.36 MiB（stripped `libunireq.dylib`）・Android 16 KB ページ対応** |
 
 ---
 
@@ -77,7 +78,7 @@ flowchart TD
 
 ### Kotlin Multiplatform（`commonMain` 1 行導入 — Android + iOS 対応）
 
-公式 KMP モジュール **`io.github.ishiikanade:unireq-kmp:0.3.0`** を `commonMain` に追加するだけで、Swift ブリッジ不要で Android（AAR）と iOS（`.klib` 内に `libunireq.a` を同梱した Kotlin/Native `cinterop`）の両方から直接利用できます。
+公式 KMP モジュール **`io.github.ishiikanade:unireq-kmp:0.4.0`** を `commonMain` に追加するだけで、Swift ブリッジ不要で Android（AAR）と iOS（`.klib` 内に `libunireq.a` を同梱した Kotlin/Native `cinterop`）の両方から直接利用できます。
 
 ```kotlin
 // settings.gradle.kts
@@ -93,7 +94,7 @@ dependencyResolutionManagement {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("io.github.ishiikanade:unireq-kmp:0.3.0")
+            implementation("io.github.ishiikanade:unireq-kmp:0.4.0")
         }
     }
 }
@@ -132,7 +133,7 @@ Xcode の **Add Package Dependencies** にリポジトリ URL を指定するか
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.3.0")
+    .package(url: "https://github.com/ishii-kanade/unireq.git", from: "0.4.0")
 ]
 ```
 
@@ -171,13 +172,50 @@ print("Protocol: \(response.httpVersion)") // .http3 / .http2 / .http11
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("io.github.ishiikanade:unireq:0.3.0")
+    implementation("io.github.ishiikanade:unireq:0.4.0")
 }
 ```
 
 AAR には Android 15+ 必須の **16 KB ページサイズアラインメント済み** 4 ABI（`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`）の `libunireq.so`・UniFFI Kotlin バインディング・JNA `@aar` 依存・設定不要の Android Platform Verifier 自動初期化（`UnireqInitProvider`）・R8/ProGuard ルールがすべて同梱されています。
 
-> GitHub Releases（[Releases](https://github.com/ishii-kanade/unireq/releases)）には **SLSA ビルド証明（Provenance）付き**で `unireqFFI.xcframework.zip` / `unireq-0.3.0.aar` が添付され、GitHub Packages Maven にも同時公開されます。
+> GitHub Releases（[Releases](https://github.com/ishii-kanade/unireq/releases)）には **SLSA ビルド証明（Provenance）付き**で `unireqFFI.xcframework.zip` / `unireq-0.4.0.aar` が添付され、GitHub Packages Maven にも同時公開されます。
+
+### Server-Sent Events（SSE / LLM トークンストリーミング）
+
+HTTP/1.1・HTTP/2・HTTP/3 (QUIC) いずれの通信でも、WHATWG 仕様準拠のバイト単位 UTF-8 / CRLF 再構成・チャンクごとのアイドルタイムアウトリセット・離脱時の単一ストリーム自動キャンセル付きで `text/event-stream` を受信できます。
+
+**Swift（`AsyncThrowingStream<SseEvent, Error>`）:**
+
+```swift
+for try await event in client.streamSse(
+    request: HttpRequest(
+        url: "https://api.example.com/v1/chat/completions",
+        method: .post,
+        headers: ["Content-Type": "application/json"],
+        body: payloadData
+    ),
+    idleTimeoutMs: 30_000
+) {
+    if event.data == "[DONE]" { break }
+    print("[\(event.event)] \(event.data)")
+}
+```
+
+**KMP `commonMain`（`Flow<SseEvent>`）:**
+
+```kotlin
+client.streamSse(
+    request = HttpRequest(
+        url = "https://api.example.com/v1/chat/completions",
+        method = HttpMethod.POST,
+        headers = mapOf("Content-Type" to "application/json"),
+        body = payloadBytes,
+    ),
+    idleTimeoutMs = 30_000L,
+).collect { event ->
+    println("[${event.event}] ${event.data}")
+}
+```
 
 ---
 
@@ -191,6 +229,7 @@ AAR には Android 15+ 必須の **16 KB ページサイズアラインメント
 - **`HttpResponse`**: `{ status: u16, headers: HashMap<String, String>, header_entries: Vec<HttpHeader>, body: Vec<u8>, http_version: HttpProtocol }`
 - **`ClientOptions`**: `{ timeout_ms, connect_timeout_ms, read_timeout_ms, max_redirects, max_response_body_bytes, user_agent, http_version_policy }`
 - **`DownloadResult` / `TransferProgress`**: 64 KiB チャンクのファイルストリーミング結果（`http_version` 含む）と進捗コールバック
+- **`SseEvent` / `SseStreamResult` / `SseListener`**: バイト単位 WHATWG Server-Sent Events ストリーミング（`stream_sse_events`、Swift `client.streamSse(...) -> AsyncThrowingStream<SseEvent, Error>`、KMP `client.streamSse(...) -> Flow<SseEvent>`）
 - **`CancellationToken`**: 多重化ストリーム単位の協調キャンセル（HTTP/2 `RST_STREAM`・HTTP/3 `STOP_SENDING`）
 - **`HttpError`**: `InsecureUrl`, `InvalidUrl`, `InvalidHeader`, `Timeout`, `TlsError`, `NetworkError`, `ResponseTooLarge { limit_bytes, reason }`, `Cancelled`
 - **`Client`**:
@@ -200,6 +239,7 @@ AAR には Android 15+ 必須の **16 KB ページサイズアラインメント
   - `with_spki_pins(pins, ms)` / `with_custom_root_and_spki_pins(pem, pins, ms)` — SPKI SHA-256 公開鍵ピン留め（バックアップピン対応）
   - `with_client_identity(cert_chain_pem, private_key_pem, root_ca_pem, ms)` — Mutual TLS (mTLS) クライアント証明書認証
   - `send(request)` / `send_cancellable(request, token)`
+  - `stream_sse_events(request, listener, idle_timeout_ms, token)`
   - `download_to_file(request, destination_path, progress)` / `upload_from_file(request, source_path, progress)`
 
 ---
@@ -208,9 +248,9 @@ AAR には Android 15+ 必須の **16 KB ページサイズアラインメント
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）上で **Rust 単体テスト＋セキュリティ/サイズガード / Android 実エミュレーター E2E＋16 KB ELF 検証＋KMP `androidMain` 検証 / iOS 実シミュレーター E2E＋KMP `iosSimulatorArm64Test`** の 3 ジョブを自動実行しています。
 
-1. **Rust 単体テスト・Clippy・サイズ/依存ガード（`rust-test` / `ubuntu-latest`）**: オフラインテスト 26 件（HTTP/1.1、単一 TLS 1.3 接続での 8 並列 HTTP/2 多重化、単一 QUIC 接続での 8 並列 HTTP/3 多重化＋ファイルストリーミング、`Alt-Svc` による H2 → H3 自動昇格、UDP 不達時の H3 → H2 自動フォールバック、Happy Eyeballs IPv6/IPv4 接続、TLS 1.3 強制・TLS 1.2 拒否、TCP/QUIC 両方での SPKI ピン留め & mTLS、クロスオリジン機密ヘッダー除去、通信中キャンセル、OS Platform Verifier、`kmp_ffi`）に加え、`scripts/check-bloat-and-size.sh` で `serde`/`reqwest`/`aws-lc-rs`/`tls12` 除外とバイナリサイズ上限を検証。
-2. **Android 実エミュレーター E2E（`android-emulator-e2e` / `ubuntu-latest` + KVM）**: `scripts/check-elf-16kb.py` で 16 KB ELF ページアラインメントを検証後、[`reactivecircus/android-emulator-runner@v2`](https://github.com/reactivecircus/android-emulator-runner)（API 34）上で Espresso テスト 5 件（TLS 1.3 GraphQL 取得・UI 描画・平文拒否・`webpki-roots` & Android `X509TrustManager` 検証・`HTTP3_PREFERRED` → TCP TLS 1.3 自動フォールバック）と `packages/android` AAR / `packages/kmp` `androidMain` ビルドを検証。
-3. **iOS 実シミュレーター E2E & KMP iOS テスト（`ios-simulator-e2e` / `macos-15`）**: [scripts/build-ios-xcframework.sh](scripts/build-ios-xcframework.sh) で XCFramework を生成し、SwiftUI サンプルの XCTest 5 件（Apple `SecTrust`・`.http3Preferred` → TCP フォールバック含む）＋ XCUITest 1 件に加え、`packages/kmp` の `iosSimulatorArm64Test`（`cinterop` + 同梱 `libunireq.a`）を実シミュレーター上で実行。
+1. **Rust 単体テスト・Clippy・サイズ/依存ガード（`rust-test` / `ubuntu-latest`）**: オフラインテスト 30 件（HTTP/1.1、単一 TLS 1.3 接続での 8 並列 HTTP/2 多重化、単一 QUIC 接続での 8 並列 HTTP/3 多重化＋ファイルストリーミング、WHATWG SSE パース［1 バイト分断 UTF-8/CRLF/BOM・サイズ上限・H2/H3 実ストリーム・ハートビートアイドルタイムアウトリセット・早期離脱時の接続維持・非 2xx ボディ保持］、`Alt-Svc` による H2 → H3 自動昇格、UDP 不達時の H3 → H2 自動フォールバック、Happy Eyeballs IPv6/IPv4 接続、TLS 1.3 強制・TLS 1.2 拒否、TCP/QUIC 両方での SPKI ピン留め & mTLS、クロスオリジン機密ヘッダー除去、通信中キャンセル、OS Platform Verifier、`kmp_ffi`）に加え、`scripts/check-bloat-and-size.sh` で `serde`/`reqwest`/`aws-lc-rs`/`tls12` 除外とバイナリサイズ上限を検証。
+2. **Android 実エミュレーター E2E（`android-emulator-e2e` / `ubuntu-latest` + KVM）**: `scripts/check-elf-16kb.py` で 16 KB ELF ページアラインメントを検証後、[`reactivecircus/android-emulator-runner@v2`](https://github.com/reactivecircus/android-emulator-runner)（API 34）上で Espresso テスト 6 件（TLS 1.3 GraphQL 取得・UI 描画・分断マルチバイト UTF-8 SSE ストリーミング・平文拒否・`webpki-roots` & Android `X509TrustManager` 検証・`HTTP3_PREFERRED` → TCP TLS 1.3 自動フォールバック）と `packages/android` AAR / `packages/kmp` `androidMain` ビルドを検証。
+3. **iOS 実シミュレーター E2E & KMP iOS テスト（`ios-simulator-e2e` / `macos-15`）**: [scripts/build-ios-xcframework.sh](scripts/build-ios-xcframework.sh) で XCFramework を生成し、SwiftUI サンプルの XCTest 6 件（Swift `AsyncThrowingStream` 分断 UTF-8 SSE・Apple `SecTrust`・`.http3Preferred` → TCP フォールバック含む）＋ XCUITest 1 件に加え、`packages/kmp` の `iosSimulatorArm64Test`（`cinterop` + 同梱 `libunireq.a`・`Flow<SseEvent>` 含む）を実シミュレーター上で実行。
 
 ---
 
